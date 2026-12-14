@@ -1,0 +1,14 @@
+{
+  "key.categories.smpcam": "SMP Cam",
+  "key.smpcam.cycle": "Trocar câmera",
+  "key.smpcam.closer": "Aproximar câmera",
+  "key.smpcam.farther": "Afastar câmera",
+  "key.smpcam.smoothing": "Suavização do plano distante",
+  "smpcam.mode.first_person": "1ª pessoa",
+  "smpcam.mode.third_person": "3ª pessoa",
+  "smpcam.mode.distant": "Plano distante",
+  "smpcam.msg.mode": "Câmera: %s",
+  "smpcam.msg.mode_distance": "Câmera: %s (%s blocos)",
+  "smpcam.msg.smoothing_on": "Suavização: ligada",
+  "smpcam.msg.smoothing_off": "Suavização: desligada"
+}

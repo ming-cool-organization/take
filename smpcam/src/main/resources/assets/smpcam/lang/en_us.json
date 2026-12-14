@@ -1,0 +1,14 @@
+{
+  "key.categories.smpcam": "SMP Cam",
+  "key.smpcam.cycle": "Cycle camera",
+  "key.smpcam.closer": "Move camera closer",
+  "key.smpcam.farther": "Move camera farther",
+  "key.smpcam.smoothing": "Toggle distant-shot smoothing",
+  "smpcam.mode.first_person": "First person",
+  "smpcam.mode.third_person": "Third person",
+  "smpcam.mode.distant": "Distant shot",
+  "smpcam.msg.mode": "Camera: %s",
+  "smpcam.msg.mode_distance": "Camera: %s (%s blocks)",
+  "smpcam.msg.smoothing_on": "Smoothing: on",
+  "smpcam.msg.smoothing_off": "Smoothing: off"
+}
