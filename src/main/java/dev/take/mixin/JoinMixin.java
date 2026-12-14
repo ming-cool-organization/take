@@ -15,6 +15,6 @@ abstract class JoinMixin {
             target = "net/minecraft/network/packet/s2c/play/GameJoinS2CPacket"))
     private void take$join(ClientConnection connection, ServerPlayerEntity player,
                            ConnectedClientData data, CallbackInfo ci) {
-        Take.join(((ConnectionAccess) connection).take$getChannel(), player);
+        Take.join(((ConnectionAccess) connection).take$getChannel(), player, connection.isLocal());
     }
 }

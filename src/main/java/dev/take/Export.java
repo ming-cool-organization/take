@@ -148,7 +148,8 @@ public final class Export {
                 String meta = """
                     {"uuid":"%s","name":"Take %s%s","version_string":"1.21.1","data_version":3955,
                     "protocol_version":767,"total_ticks":%d,"chunks":{%s}}
-                    """.formatted(UUID.randomUUID(), session.getFileName().toString().replaceAll("[^a-zA-Z0-9_-]", ""),
+                    """.formatted(UUID.randomUUID(), output.getFileName().toString().replaceFirst("(?i)\\.zip$", "")
+                                .replaceFirst("^Take-", "").replaceAll("[^a-zA-Z0-9_-]", ""),
                         partial ? " (partial)" : "", total, durations);
                 zip.write(meta.getBytes(StandardCharsets.UTF_8));
                 zip.closeEntry();

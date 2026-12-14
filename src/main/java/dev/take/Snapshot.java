@@ -70,12 +70,12 @@ final class Snapshot {
         return bytes(b -> state.codec().encode(b, packet));
     }
 
-    static void refresh(ServerPlayerEntity player, Recording rec, long key) {
+    static void refresh(ServerPlayerEntity player, Recording rec, long key, int type) {
         var manager = player.getServerWorld().getChunkManager();
         var chunk = manager.getWorldChunk(ChunkPos.getPackedX(key), ChunkPos.getPackedZ(key));
         if (chunk != null) {
             var packet = new ChunkDataS2CPacket(chunk, manager.getLightingProvider(), null, null);
-            rec.terrain(Segments.REFRESH, key, encode(player, packet));
+            rec.terrain(type, key, encode(player, packet));
         }
     }
 

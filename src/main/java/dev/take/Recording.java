@@ -22,6 +22,10 @@ final class Recording {
     volatile Object dimension;
     volatile boolean rotationRequested;
     private ChunkPack pack;
+    final Set<Long> initialChunks = ConcurrentHashMap.newKeySet();
+    private List<Archive.Item> initialState = List.of();
+    volatile boolean committed;
+    boolean announced;
     private final List<byte[]> config;
     private final byte[] local;
     private volatile boolean login;
@@ -63,13 +67,34 @@ final class Recording {
         this.local = local;
     }
 
+    void resume(Segments.Seed seed) {
+        initialState = seed.entities();
+        packet(seed.login(), true);
+    }
+
+    String fault() { return fault; }
+
     synchronized void packet(byte[] data, boolean first) {
         if (first && !login) login = true;
         if (login) offer(new Frame(Archive.GAME, data, null, false, 0, null));
     }
 
+    synchronized boolean canBackfill() { return pending < LIMIT / 4; }
+
     synchronized void terrain(int type, long key, byte[] data) {
-        if (login) offer(new Frame(type, data, null, false, 0, null, key, null));
+        if (!login || closing) return;
+        if (type == Segments.RESET) initialChunks.clear();
+        if (type == Segments.FORGET) initialChunks.remove(key);
+        if (type == Archive.CHUNK) {
+            // Local connections can send the entire view in one burst. Rebuild pending
+            // terrain from loaded chunks on the server thread when the writer catches up.
+            if (pending > LIMIT / 2) {
+                initialChunks.add(key);
+                return;
+            }
+            initialChunks.remove(key);
+        }
+        offer(new Frame(type, data, null, false, 0, null, key, null));
     }
 
     synchronized void rotate(Segments.Seed seed) {
@@ -120,9 +145,11 @@ final class Recording {
         return frame;
     }
 
-    void write(ChunkPack storage) throws Exception {
+    Path write(ChunkPack storage) throws Exception {
         pack = storage;
-        write(pack.directory.resolve("session-" + player + "-" + System.currentTimeMillis() + "-" + UUID.randomUUID()));
+        Path session = pack.directory.resolve("session-" + player + "-" + System.currentTimeMillis() + "-" + UUID.randomUUID());
+        write(session);
+        return session;
     }
 
     void write(Path root) throws Exception {
@@ -130,8 +157,9 @@ final class Recording {
             Frame first = next();
             if (first == null) throw new IOException("Missing login");
             try (Segments archive = new Segments(root, pack, player, config,
-                    new Segments.Seed(first.data, local, List.of()), refresh)) {
+                    new Segments.Seed(first.data, local, initialState), refresh)) {
                 archive.begin();
+                initialState = List.of();
                 boolean requested = false;
                 boolean audioFailed = false;
                 Frame frame;
@@ -156,6 +184,7 @@ final class Recording {
                         continue;
                     }
                     archive.action(frame.type, frame.key, bytes);
+                    if (!committed && frame.type == Archive.TICK) committed = true;
                     if (archive.overloaded()) {
                         stop("terrain updates outpaced refresh");
                         fault = "terrain updates outpaced refresh";

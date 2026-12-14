@@ -3,7 +3,7 @@
   "id": "take",
   "version": "${version}",
   "name": "Take",
-  "environment": "server",
+  "environment": "*",
   "entrypoints": {
     "main": ["dev.take.Take"],
     "voicechat": ["dev.take.Voice"]
