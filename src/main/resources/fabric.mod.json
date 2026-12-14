@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "take",
+  "version": "${version}",
+  "name": "Take",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["dev.take.Take"],
+    "voicechat": ["dev.take.Voice"]
+  },
+  "mixins": ["take.mixins.json"],
+  "depends": {"fabricloader": ">=0.16.10", "minecraft": "1.21.1", "java": ">=21"}
+}

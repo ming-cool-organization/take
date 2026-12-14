@@ -1,4 +1,7 @@
-*.md
 build/
 .gradle/
 run/
+*.log
+replays-private/
+.idea/
+*.iml

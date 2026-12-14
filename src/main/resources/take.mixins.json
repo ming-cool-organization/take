@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.take.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "JoinMixin", "EncoderMixin", "ServerMixin"],
+  "injectors": {"defaultRequire": 1}
+}

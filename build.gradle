@@ -1,0 +1,46 @@
+plugins {
+    id 'fabric-loom' version '1.9.2'
+}
+group = 'dev.take'
+version = '0.3.0'
+base { archivesName = 'take-1.21.1' }
+
+repositories {
+    maven {
+        url = 'https://maven.maxhenkel.de/repository/public'
+        content { includeGroup 'de.maxhenkel.voicechat' }
+    }
+}
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+    mappings "net.fabricmc:yarn:${yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${loader_version}"
+    compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.5.27'
+    testImplementation "net.fabricmc:fabric-loader-junit:${loader_version}"
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach { options.release = 21 }
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') { expand version: project.version }
+}
+
+test {
+    useJUnitPlatform()
+    dependsOn remapJar
+    inputs.file(remapJar.archiveFile)
+    systemProperty 'take.jar', remapJar.archiveFile.get().asFile.absolutePath
+    systemProperty 'fabric.side', 'server'
+    workingDir = file('build/test-server')
+    doFirst { workingDir.mkdirs() }
+}
+
+tasks.register('chunkBench', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.take.ChunkBench'
+    jvmArgs '-Xms256m', '-Xmx256m'
+}
+jar { manifest { attributes 'Main-Class': 'dev.take.Export' } }

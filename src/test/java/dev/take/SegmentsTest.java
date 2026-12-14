@@ -1,0 +1,130 @@
+package dev.take;
+
+import com.google.gson.JsonParser;
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.zip.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
+
+class SegmentsTest {
+    @TempDir Path root;
+    private static final byte[] EMPTY = new byte[0];
+    private static final Segments.Seed SEED = new Segments.Seed(new byte[]{1}, new byte[]{2}, List.of());
+
+    private Segments open(ChunkPack pack, String name) {
+        return new Segments(root.resolve(name), pack, UUID.randomUUID(), List.of(), SEED,
+                new ConcurrentLinkedQueue<>());
+    }
+
+    @Test void sharedAppendAndCorruption() throws Exception {
+        byte[] raw = new byte[32768];
+        new Random(4321).nextBytes(raw);
+        Path source = root.resolve(ChunkPack.NAME);
+        try (var pack = new ChunkPack(root); var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<byte[]>> futures = new ArrayList<>();
+            var barrier = new CyclicBarrier(16);
+            for (int i = 0; i < 16; i++) futures.add(pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return pack.put(raw.clone());
+            }));
+            for (var f : futures) assertArrayEquals(futures.getFirst().get(), f.get());
+            assertEquals(15 * raw.length, pack.reusedBytes());
+            long length = Files.size(source);
+            for (String name : List.of("one", "two")) {
+                try (var session = open(pack, name)) {
+                    session.action(Archive.CHUNK, 5, raw);
+                    session.action(Archive.TICK, 0, EMPTY);
+                    session.publish(false);
+                }
+            }
+            assertEquals(length, Files.size(source));
+        }
+        Path result = root.resolve("one.zip");
+        new Export().write(root.resolve("one"), result);
+        try (ZipFile zip = new ZipFile(result.toFile())) {
+            var data = new DataInputStream(zip.getInputStream(zip.getEntry("level_chunk_caches/0")));
+            assertArrayEquals(raw, data.readNBytes(data.readInt()));
+            assertEquals(-1, data.read());
+        }
+        Files.write(source, new byte[]{0});
+        assertThrows(IOException.class, () -> new Export().write(root.resolve("two"), root.resolve("bad.zip")));
+        assertFalse(Files.exists(root.resolve("bad.zip")));
+    }
+
+    @Test void fourHoursAndMoreThan256MiB() throws Exception {
+        byte[] data = new byte[1024];
+        int ticks = 4 * 60 * 60 * 20;
+        int count = 1;
+        try (var pack = new ChunkPack(root); var session = open(pack, "long")) {
+            for (int i = 0; i < ticks; i++) {
+                session.action(Archive.GAME, 0, data);
+                session.action(Archive.TICK, 0, EMPTY);
+                if (session.due() && i + 1 < ticks) {
+                    session.rotate(SEED, false);
+                    count++;
+                }
+            }
+            session.publish(false);
+        }
+        assertEquals(24, count);
+        Path dest = root.resolve("long.zip");
+        new Export().write(root.resolve("long"), dest);
+        try (var zip = new ZipFile(dest.toFile())) {
+            var meta = JsonParser.parseReader(new InputStreamReader(zip.getInputStream(
+                    zip.getEntry("metadata.json")))).getAsJsonObject();
+            assertEquals(ticks, meta.get("total_ticks").getAsInt());
+            assertEquals(24, meta.getAsJsonObject("chunks").size());
+            assertTrue(zip.stream().mapToLong(ZipEntry::getSize).sum() > 256L << 20);
+        }
+    }
+
+    @Test void byteRotation() throws Exception {
+        try (var pack = new ChunkPack(root); var session = open(pack, "size")) {
+            byte[] data = new byte[1 << 20];
+            for (int i = 0; i < 64; i++) session.action(Archive.GAME, 0, data);
+            session.action(Archive.TICK, 0, EMPTY);
+            assertTrue(session.due());
+            session.rotate(SEED, false);
+            session.action(Archive.TICK, 0, EMPTY);
+            session.publish(false);
+        }
+        assertEquals(2, root.resolve("size").toFile().list().length);
+    }
+
+    @Test void seekIncludesOnlyCurrentChunksAndDeltas() throws Exception {
+        try (var pack = new ChunkPack(root); var session = open(pack, "seek")) {
+            for (int i = 0; i < 513; i++) {
+                session.action(Archive.CHUNK, i, new byte[]{(byte) i, (byte)(i >>> 8)});
+                if (i < 512) session.action(Segments.FORGET, i, EMPTY);
+            }
+            session.action(Segments.CHANGE, 512, new byte[]{33});
+            session.action(Archive.TICK, 0, EMPTY);
+            session.rotate(SEED, false);
+            session.action(Archive.TICK, 0, EMPTY);
+            session.publish(false);
+        }
+        Path dest = root.resolve("seek.zip");
+        new Export().write(root.resolve("seek"), dest);
+        try (ZipFile zip = new ZipFile(dest.toFile())) {
+            assertNotNull(zip.getEntry("level_chunk_caches/1"));
+            var in = new DataInputStream(zip.getInputStream(zip.getEntry("c1.flashback")));
+            assertEquals(0xD780E884, in.readInt());
+            assertEquals(7, in.readByte());
+            for (int i = 0; i < 7; i++) in.skipNBytes(in.readUnsignedByte());
+            assertEquals(25, in.readInt());
+            in.skipNBytes(12);
+            assertEquals(6, in.readUnsignedByte());
+            assertEquals(2, in.readInt());
+            assertEquals(0x90, in.readUnsignedByte());
+            assertEquals(0x4e, in.readUnsignedByte());
+            assertEquals(1, in.readByte());
+            assertEquals(1, in.readInt());
+            assertEquals(33, in.readByte());
+            assertEquals(4, in.readByte());
+        }
+    }
+}
