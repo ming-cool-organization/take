@@ -20,7 +20,7 @@ class LocalCaptureTest {
     @Test void registersControls() {
         CommandDispatcher<ServerCommandSource> dispatcher = new CommandDispatcher<>();
         Take.register(dispatcher);
-        for (String action : List.of("start", "stop", "status"))
+        for (String action : List.of("start", "stop", "status", "clip", "diagnostics"))
             assertNotNull(dispatcher.findNode(List.of("take", action)).getCommand());
     }
 
@@ -73,6 +73,28 @@ class LocalCaptureTest {
                 assertEquals(0, in.readInt());
                 assertEquals(-1, in.read());
             }
+        } finally { host.finishAndReleaseAll(); }
+    }
+
+    @Test void idleHostRetainsOnlyVisibleEntitiesForManualStart() {
+        SharedConstants.createGameVersion();
+        Bootstrap.initialize();
+        var host = new EmbeddedChannel(new LocalCapture(DynamicRegistryManager.EMPTY));
+        try {
+            var view = new PlayerView(host);
+            host.attr(PlayerView.KEY).set(view);
+            for (int id : new int[]{5, 9}) {
+                var spawn = new EntitySpawnS2CPacket(id, UUID.randomUUID(), 0, 0, 0, 0, 0,
+                        net.minecraft.entity.EntityType.COW, 0, net.minecraft.util.math.Vec3d.ZERO, 0);
+                host.writeOutbound(spawn);
+                assertSame(spawn, host.readOutbound());
+            }
+            host.writeOutbound(new EntitiesDestroyS2CPacket(5));
+            host.writeOutbound(new WorldTimeUpdateS2CPacket(1, 2, true));
+            var rec = new Recording(UUID.randomUUID(), List.of(), new byte[]{1});
+            view.resume(rec);
+            assertEquals(Set.of(9), rec.tracked);
+            assertNull(host.attr(Take.KEY).get());
         } finally { host.finishAndReleaseAll(); }
     }
 }

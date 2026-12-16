@@ -9,17 +9,47 @@ import org.slf4j.LoggerFactory;
 
 final class Recording {
     private static final int LIMIT = 8 * 1024 * 1024;
-    private static final Frame END = new Frame(-1, new byte[0], null, false, 0, null);
-    private static final Frame NEXT_TICK = new Frame(Archive.TICK, new byte[0], null, false, 0, null);
+    private static final Frame END = new Frame(-1, new byte[0]);
+    private static final Frame NEXT_TICK = new Frame(Archive.TICK, new byte[0]);
     private final ArrayBlockingQueue<Frame> queue = new ArrayBlockingQueue<>(8193);
     private final Map<UUID, Decoder> audio = new HashMap<>();
     private int pending;
     private volatile boolean closing;
     private volatile String fault;
     final UUID player;
+    Policy policy;
+    Timeline timeline;
+    boolean smart;
+    volatile boolean buffering;
+    volatile boolean partial;
+    volatile int submitted;
+    private int lastAnchor;
+
+    private static final class Event extends Frame {
+        final Timeline.Event value;
+        Event(Timeline.Event value) { super(-2, NEXT_TICK.data); this.value = value; }
+    }
+
+    synchronized void event(Timeline.Event e) {
+        if (!closing && timeline != null && login) offer(new Event(e));
+    }
+
+    synchronized void finish(String kind, String label) {
+        event(new Timeline.Event(kind, label, "", 0, 0));
+        stop(null);
+    }
+
+    synchronized int queued() { return pending; }
+    boolean expired() {
+        if (policy == null) return false;
+        if (smart)
+            return timeline.until >= 0 && submitted >= timeline.until;
+        return policy.maxSeconds() > 0 && submitted >= policy.maxSeconds() * 20;
+    }
     final ConcurrentLinkedQueue<Long> refresh = new ConcurrentLinkedQueue<>();
     final Set<Integer> tracked = ConcurrentHashMap.newKeySet();
     volatile Object dimension;
+    Object sampleWorld;
     volatile boolean rotationRequested;
     private ChunkPack pack;
     final Set<Long> initialChunks = ConcurrentHashMap.newKeySet();
@@ -49,16 +79,56 @@ final class Recording {
     }
 
     interface Decoder extends AutoCloseable {
-        byte[] decode(byte[] opus, boolean whisper, float distance);
+        byte[] decode(byte[] opus, boolean group, boolean whisper, float distance);
         void close();
     }
     interface Factory { Decoder create(UUID speaker); }
-    private record Frame(int type, byte[] data, UUID speaker, boolean whisper, float distance, Factory factory,
-                         long key, Segments.Seed seed) {
-        Frame(int type, byte[] data, UUID speaker, boolean whisper, float distance, Factory factory) {
-            this(type, data, speaker, whisper, distance, factory, 0, null);
+    private static class Frame {
+        final int type;
+        final byte[] data;
+
+        Frame(int type, byte[] data) {
+            this.type = type;
+            this.data = data;
         }
-        int weight() { return seed == null ? data.length : seed.weight(); }
+
+        int weight() { return data.length; }
+    }
+
+    private static final class Terrain extends Frame {
+        final long key;
+
+        Terrain(int type, byte[] data, long key) {
+            super(type, data);
+            this.key = key;
+        }
+    }
+
+    private static final class Rotation extends Frame {
+        final Segments.Seed seed;
+
+        Rotation(Segments.Seed seed) {
+            super(Segments.ROTATE, NEXT_TICK.data);
+            this.seed = seed;
+        }
+
+        @Override int weight() { return seed.weight(); }
+    }
+
+    private static final class Voice extends Frame {
+        final UUID speaker;
+        final boolean group, whisper;
+        final float distance;
+        final Factory factory;
+
+        Voice(byte[] data, UUID speaker, boolean group, boolean whisper, float distance, Factory factory) {
+            super(Archive.SOUND, data);
+            this.speaker = speaker;
+            this.group = group;
+            this.whisper = whisper;
+            this.distance = distance;
+            this.factory = factory;
+        }
     }
 
     Recording(UUID player, List<byte[]> config, byte[] local) {
@@ -67,7 +137,9 @@ final class Recording {
         this.local = local;
     }
 
+    private boolean resuming;
     void resume(Segments.Seed seed) {
+        resuming = true;
         initialState = seed.entities();
         packet(seed.login(), true);
     }
@@ -75,8 +147,11 @@ final class Recording {
     String fault() { return fault; }
 
     synchronized void packet(byte[] data, boolean first) {
-        if (first && !login) login = true;
-        if (login) offer(new Frame(Archive.GAME, data, null, false, 0, null));
+        boolean joining = first && !login;
+        if (joining) login = true;
+        if (login) offer(new Frame(Archive.GAME, data));
+        if (joining && timeline != null && !resuming)
+            event(new Timeline.Event("join", timeline.name, "", 0, 0));
     }
 
     synchronized boolean canBackfill() { return pending < LIMIT / 4; }
@@ -94,34 +169,40 @@ final class Recording {
             }
             initialChunks.remove(key);
         }
-        offer(new Frame(type, data, null, false, 0, null, key, null));
+        offer(new Terrain(type, data, key));
     }
 
     synchronized void rotate(Segments.Seed seed) {
-        if (login) offer(new Frame(Segments.ROTATE, NEXT_TICK.data, null, false, 0, null, 0, seed));
+        if (login) offer(new Rotation(seed));
+        lastAnchor = submitted;
         rotationRequested = false;
     }
 
     synchronized void tick(byte[] position) {
         if (!login) return;
-        if (position != null) offer(new Frame(Archive.MOVE, position, null, false, 0, null));
+        if (position != null) offer(new Frame(Archive.MOVE, position));
         offer(NEXT_TICK);
+        submitted++;
+        if (buffering && submitted - lastAnchor >= 100) rotationRequested = true;
     }
 
-    synchronized void voice(UUID speaker, byte[] data, boolean whisper, float distance, Factory factory) {
+    synchronized void voice(UUID speaker, byte[] data, boolean group, boolean whisper, float distance, Factory factory) {
         if (login && !closing && data.length > 0 && data.length <= 4096)
-            offer(new Frame(Archive.SOUND, data.clone(), speaker, whisper, distance, factory));
+            offer(new Voice(data.clone(), speaker, group, whisper, distance, factory));
     }
 
     private void offer(Frame frame) {
         if (closing) return;
         int bytes = frame.weight();
         if (bytes > LIMIT - pending || queue.remainingCapacity() <= 1) {
+            Costs.DROPPED.add(bytes);
             stop("queue full");
             return;
         }
         pending += bytes;
+        long start = Costs.start();
         queue.add(frame);
+        Costs.QUEUE.end(start, bytes);
     }
 
     synchronized void stop(String reason) {
@@ -149,7 +230,7 @@ final class Recording {
         pack = storage;
         Path session = pack.directory.resolve("session-" + player + "-" + System.currentTimeMillis() + "-" + UUID.randomUUID());
         write(session);
-        return session;
+        return buffering ? null : session;
     }
 
     void write(Path root) throws Exception {
@@ -158,32 +239,55 @@ final class Recording {
             if (first == null) throw new IOException("Missing login");
             try (Segments archive = new Segments(root, pack, player, config,
                     new Segments.Seed(first.data, local, initialState), refresh)) {
-                archive.begin();
+                Rolling ring = buffering ? new Rolling(archive, timeline, policy.previous(),
+                        Math.clamp(Runtime.getRuntime().maxMemory() / 64, 8L << 20, 32L << 20)) : null;
+                if (ring == null) archive.begin();
                 initialState = List.of();
                 boolean requested = false;
                 boolean audioFailed = false;
                 Frame frame;
                 while ((frame = next()) != null) {
+                    if (frame instanceof Event event) {
+                        timeline.event(event.value, policy);
+                        if (ring != null && timeline.until >= 0) {
+                            ring.flush();
+                            ring = null;
+                            buffering = false;
+                            rotationRequested = false;
+                        }
+                        continue;
+                    }
                     byte[] bytes = frame.data;
-                    if (frame.type == Archive.SOUND) {
+                    if (frame instanceof Voice voice) {
                         if (audioFailed) continue;
                         try {
-                            if (audio.size() >= 64 && !audio.containsKey(frame.speaker))
+                            if (audio.size() >= 64 && !audio.containsKey(voice.speaker))
                                 throw new IllegalStateException("Too many voice streams");
-                            Decoder decoder = audio.computeIfAbsent(frame.speaker, frame.factory::create);
-                            bytes = decoder.decode(bytes, frame.whisper, frame.distance);
+                            Decoder decoder = audio.computeIfAbsent(voice.speaker, voice.factory::create);
+                            long start = Costs.start();
+                            bytes = decoder.decode(bytes, voice.group, voice.whisper, voice.distance);
+                            Costs.AUDIO.end(start, bytes.length);
                         } catch (RuntimeException | LinkageError ex) {
                             LoggerFactory.getLogger("take").error("Disabling audio for {}", player, ex);
                             audioFailed = true;
                             continue;
                         }
                     }
-                    if (frame.type == Segments.ROTATE) {
-                        archive.rotate(frame.seed, audioFailed);
+                    if (frame instanceof Rotation rotation) {
+                        if (ring != null) ring.seed(rotation.seed);
+                        else archive.rotate(rotation.seed, audioFailed);
                         requested = false;
                         continue;
                     }
-                    archive.action(frame.type, frame.key, bytes);
+                    long key = frame instanceof Terrain terrain ? terrain.key : 0;
+                    if (timeline != null && frame.type == Archive.TICK) timeline.ticks++;
+                    if (ring != null) {
+                        ring.action(frame.type, key, bytes);
+                        continue;
+                    }
+                    long start = frame.type == Archive.SOUND ? Costs.start() : 0;
+                    archive.action(frame.type, key, bytes);
+                    if (frame.type == Archive.SOUND) Costs.AUDIO_WRITE.end(start, bytes.length);
                     if (!committed && frame.type == Archive.TICK) committed = true;
                     if (archive.overloaded()) {
                         stop("terrain updates outpaced refresh");
@@ -196,7 +300,10 @@ final class Recording {
                     }
                 }
                 if (fault != null) LoggerFactory.getLogger("take").error("Partial replay {}: {}", player, fault);
-                archive.publish(fault != null || audioFailed);
+                if (ring != null) return;
+                partial = fault != null || audioFailed;
+                if (partial) Costs.PARTIAL.add(1);
+                archive.publish(partial);
             }
         } finally {
             stop(null);

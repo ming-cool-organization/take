@@ -37,7 +37,11 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
     private void capture(ChannelHandlerContext ctx, Packet<?> packet) {
         Channel channel = ctx.channel();
         Recording rec = channel.attr(Take.KEY).get();
-        if (rec == null || !rec.active() || packet instanceof MovementAccess ||
+        if (rec == null || !rec.active()) {
+            Take.observe(channel, packet);
+            return;
+        }
+        if (packet instanceof MovementAccess ||
                 packet instanceof UnloadChunkS2CPacket) {
             Take.encoded(channel, packet, null);
             return;
@@ -45,7 +49,9 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
         if (!Take.allowed(packet)) return;
         ByteBuf bytes = ctx.alloc().buffer();
         try {
+            long start = Costs.start();
             state.codec().encode(bytes, (Packet<? super ClientPlayPacketListener>) packet);
+            Costs.SERIALIZE.end(start, bytes.readableBytes());
             Take.encoded(channel, packet, bytes);
         } finally { bytes.release(); }
     }

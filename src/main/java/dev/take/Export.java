@@ -10,8 +10,8 @@ import java.util.zip.*;
 
 /** Offline exporter. Runs from the same JAR with only Java 21, no Minecraft classes. */
 public final class Export {
-    private final LinkedHashMap<Long, byte[]> chunks = new LinkedHashMap<>();
-    private final Map<Long, Integer> indices = new HashMap<>();
+    private record Chunk(int id, byte[] ref) {}
+    private final LinkedHashMap<Long, Chunk> chunks = new LinkedHashMap<>();
     private final byte[] buffer = new byte[65536];
     private final byte[] header;
     private int page, count, pageBytes;
@@ -29,10 +29,10 @@ public final class Export {
 
     private int index(byte[] ref) throws IOException {
         long offset = ByteBuffer.wrap(ref).getLong();
-        Integer existing = indices.get(offset);
+        Chunk existing = chunks.get(offset);
         if (existing != null) {
-            if (!Arrays.equals(chunks.get(offset), ref)) throw new IOException("Conflicting chunk references");
-            return existing;
+            if (!Arrays.equals(existing.ref, ref)) throw new IOException("Conflicting chunk references");
+            return existing.id;
         }
         // Flashback locates cache files by index / 10000. Sparse pages limit decode bursts.
         if (count >= 512 || pageBytes >= 16 << 20) {
@@ -41,8 +41,7 @@ public final class Export {
         }
         int id = Math.addExact(Math.multiplyExact(page, 10000), count++);
         pageBytes = Math.addExact(pageBytes, ByteBuffer.wrap(ref).getInt(12));
-        indices.put(offset, id);
-        chunks.put(offset, ref);
+        chunks.put(offset, new Chunk(id, ref));
         return id;
     }
 
@@ -99,20 +98,22 @@ public final class Export {
         }
     }
 
-    void write(Path session, Path output) throws IOException {
+    int write(Path session, Path output) throws IOException {
+        long start = Costs.start();
+        Properties index = Timeline.load(session);
         if (Files.exists(output)) throw new FileAlreadyExistsException(output.toString());
         List<Path> files;
         try (var stream = Files.list(session)) {
             files = stream.filter(p -> p.toString().endsWith(".take")).sorted().toList();
         }
         if (files.isEmpty()) throw new IOException("No closed segments");
+        int total = 0;
         Path temp = Files.createTempFile(output.toAbsolutePath().getParent(), "export-", ".tmp");
         try {
             try (var file = FileChannel.open(temp, StandardOpenOption.WRITE);
                  var zip = new Archive.ReplayZip(file)) {
                 var out = new DataOutputStream(new BufferedOutputStream(zip, 65536));
                 StringJoiner durations = new StringJoiner(",");
-                int total = 0;
                 boolean partial = false;
                 for (int i = 0; i < files.size(); i++) {
                     Path source = files.get(i);
@@ -129,16 +130,15 @@ public final class Export {
                     durations.add("\"" + entry + "\":{\"duration\":" + ticks + "}");
                 }
                 if (!chunks.isEmpty()) {
-                    try (FileChannel pack = FileChannel.open(session.getParent().resolve(ChunkPack.NAME))) {
-                        for (var entry : chunks.entrySet()) {
-                            int id = indices.get(entry.getKey());
+                    try (FileChannel pack = FileChannel.open(session.getParent().resolve(ChunkPack.NAME));
+                         var reader = new ChunkPack.Reader(pack)) {
+                        for (var chunk : chunks.values()) {
+                            int id = chunk.id;
                             if (id % 10000 == 0) {
                                 out.flush();
                                 zip.putNextEntry(new ZipEntry("level_chunk_caches/" + id / 10000));
                             }
-                            byte[] bytes = ChunkPack.read(pack, entry.getValue());
-                            out.writeInt(bytes.length);
-                            out.write(bytes);
+                            reader.transfer(chunk.ref, out);
                         }
                         out.flush();
                         zip.closeEntry();
@@ -147,10 +147,10 @@ public final class Export {
                 zip.putNextEntry(new ZipEntry("metadata.json"));
                 String meta = """
                     {"uuid":"%s","name":"Take %s%s","version_string":"1.21.1","data_version":3955,
-                    "protocol_version":767,"total_ticks":%d,"chunks":{%s}}
-                    """.formatted(UUID.randomUUID(), output.getFileName().toString().replaceFirst("(?i)\\.zip$", "")
+                    "protocol_version":767,"total_ticks":%d,"chunks":{%s},"markers":%s}
+                    """.formatted(UUID.fromString(index.getProperty("id", UUID.randomUUID().toString())), output.getFileName().toString().replaceFirst("(?i)\\.zip$", "")
                                 .replaceFirst("^Take-", "").replaceAll("[^a-zA-Z0-9_-]", ""),
-                        partial ? " (partial)" : "", total, durations);
+                        partial ? " (partial)" : "", total, durations, Timeline.markers(index, total));
                 zip.write(meta.getBytes(StandardCharsets.UTF_8));
                 zip.closeEntry();
                 zip.finish();
@@ -158,6 +158,8 @@ public final class Export {
                 file.force(true);
             }
             Files.move(temp, output, StandardCopyOption.ATOMIC_MOVE);
+            Costs.EXPORT.end(start, Costs.enabled ? Files.size(output) : 0);
+            return total;
         } finally { Files.deleteIfExists(temp); }
     }
 }

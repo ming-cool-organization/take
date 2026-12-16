@@ -30,19 +30,24 @@ public final class Take implements ModInitializer {
     private static final ConcurrentMap<UUID, Recording> LIVE = new ConcurrentHashMap<>();
     private static final Set<Thread> WRITERS = ConcurrentHashMap.newKeySet();
     private static final Path GAME = FabricLoader.getInstance().getGameDir();
-    private static final Path ROOT = GAME.resolve("replays-private");
-    private static final Path EXPORTS = GAME.resolve("flashback/replays");
+    static final Path ROOT = GAME.resolve("replays-private");
+    static final Path EXPORTS = GAME.resolve("flashback/replays");
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
-    private static final Semaphore EXPORT_SLOT = new Semaphore(1, true);
+    private static final Semaphore EXPORT_SLOT = new Semaphore(
+            Runtime.getRuntime().availableProcessors() >= 6 ? 2 : 1, true);
     private static final ConcurrentMap<UUID, PlayerView> VIEWS = new ConcurrentHashMap<>();
     private static final ConcurrentLinkedQueue<Runnable> notices = new ConcurrentLinkedQueue<>();
     private static ChunkPack pack;
-    private static boolean integrated;
+    static final Path SETTINGS = FabricLoader.getInstance().getConfigDir().resolve("take.properties");
+    static volatile Policy policy = Policy.parse(Policy.DEFAULTS);
+    private static volatile boolean configured;
+    private static final Set<UUID> rearm = new HashSet<>();
+    private static volatile String health = "OK";
     private static Boolean manual;
     private static final ChunkCache CHUNKS = new ChunkCache();
     private static Thread recovery;
     private static List<byte[]> config;
-    private static Set<UUID> players = Set.of(), speakers = Set.of();
+
     private static final Set<String> WORLD = Set.of("""
             login add_entity add_experience_orb animate block_destruction block_entity_data block_event
             block_update change_difficulty chunks_biomes damage_event entity_event explode game_event
@@ -55,20 +60,43 @@ public final class Take implements ModInitializer {
             """.trim().split("\\s+"));
 
     @Override public void onInitialize() {
-        recoverInterrupted();
-        Path file = FabricLoader.getInstance().getConfigDir().resolve("take.properties");
         try {
-            if (Files.notExists(file)) Files.writeString(file, "integrated=true\nplayers=\nvoice=\n", StandardOpenOption.CREATE_NEW);
-            Properties properties = new Properties();
-            try (var reader = Files.newBufferedReader(file)) { properties.load(reader); }
-            Set<UUID> selected = ids(properties.getProperty("players", ""));
-            speakers = ids(properties.getProperty("voice", ""));
-            integrated = Boolean.parseBoolean(properties.getProperty("integrated", "true").trim());
-            players = selected;
-            LOG.info("Take enabled for {} players, {} voice IDs, {} chunk workers", players.size(), speakers.size(), ChunkPack.WORKERS);
+            if (Files.notExists(SETTINGS)) {
+                boolean dedicated = FabricLoader.getInstance().getEnvironmentType() == net.fabricmc.api.EnvType.SERVER;
+                Policy.save(SETTINGS, dedicated ? Policy.smp(Policy.DEFAULTS) : Policy.DEFAULTS);
+            }
+            reload();
         } catch (Exception ex) {
-            LOG.error("Recording disabled. Check {}", file, ex);
+            LOG.error("Recording disabled. Check {}", SETTINGS, ex);
         }
+        recoverInterrupted();
+    }
+
+    static void reload() throws java.io.IOException {
+        policy = Policy.parse(Policy.read(SETTINGS));
+        Costs.enabled = policy.profile();
+        try { Diagnostics.sampling(Costs.enabled); }
+        catch (LinkageError | RuntimeException ex) { LOG.warn("JFR unavailable", ex); }
+        configured = true;
+    }
+
+    static String dashboard() {
+        return String.join(" • ", dashboardRows());
+    }
+
+    static String[] dashboardRows() {
+        long used = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
+        return new String[]{"Câmeras " + LIVE.size() + " • Fila " + LIVE.values().stream().mapToInt(Recording::queued).sum()/1024
+                + " KiB", "JVM " + used/1048576 + " MiB • Erros " + Costs.ERRORS.count(),
+                "Parciais " + Costs.PARTIAL.count() + " • " + health};
+    }
+
+    static void history(String message) {
+        try {
+            Files.createDirectories(ROOT);
+            Files.writeString(ROOT.resolve("recovery.log"), LocalDateTime.now() + " " + message + System.lineSeparator(),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (java.io.IOException ex) { LOG.error("Recovery log", ex); }
     }
 
     // Enumerate before accepting connections. Only old files are eligible for repair.
@@ -78,48 +106,134 @@ public final class Take implements ModInitializer {
         try (var files = Files.walk(ROOT, 3)) {
             pending = files.filter(path -> path.toString().endsWith(".part"))
                     .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                    .filter(path -> Files.isRegularFile(path.resolveSibling(path.getFileName() + ".idx"),
-                            LinkOption.NOFOLLOW_LINKS)).toList();
+                    .filter(Checkpoints::available).toList();
         } catch (Exception ex) {
             LOG.error("Cannot list interrupted replays", ex);
             return;
         }
-        if (pending.isEmpty()) return;
+
         recovery = Thread.ofVirtual().name("take-recovery").start(() -> {
             for (Path part : pending) {
-                try { Checkpoints.recover(part); }
-                catch (Exception ex) { LOG.error("Keeping interrupted replay {}", part, ex); }
+                try {
+                    String file = part.getFileName().toString();
+                    if (file.endsWith(".take.part") && Files.isRegularFile(part.getParent().resolve(Timeline.INDEX))
+                            && Files.exists(part.resolveSibling(file.replace(".take.part", ".recovered.take")))) continue;
+                    Path restored = Checkpoints.recover(part);
+                    if (restored.toString().endsWith(".take")) Catalog.indexRecovery(part.getParent());
+                    health = "Recuperado";
+                    history("OK " + restored);
+                }
+                catch (Exception ex) {
+                    health = "Falha de recuperação";
+                    Costs.ERRORS.add(1);
+                    history("ERROR " + part + " " + ex);
+                    LOG.error("Keeping interrupted replay {}", part, ex);
+                }
             }
+            try { if (configured) Catalog.prune(ROOT, EXPORTS, policy, System.currentTimeMillis()); }
+            catch (Exception ex) { LOG.error("Retention failed", ex); Costs.ERRORS.add(1); }
         });
     }
 
-    private static Set<UUID> ids(String list) {
-        Set<UUID> result = new HashSet<>();
-        if (!list.isBlank()) for (String item : list.split(",", -1)) {
-            UUID uuid = UUID.fromString(item.trim());
-            if (!uuid.toString().equalsIgnoreCase(item.trim())) throw new IllegalArgumentException(item);
-            result.add(uuid);
+    static Recording recording(UUID id) { return LIVE.get(id); }
+
+    static boolean beginPlayer(ServerPlayerEntity player) {
+        PlayerView view = VIEWS.get(player.getUuid());
+        if (view == null || !begin(view, player, true)) return false;
+        var rec = LIVE.get(player.getUuid());
+        if (rec != null && rec.smart) {
+            rec.smart = false;
+            signal(rec, "manual", "Start");
         }
-        return Set.copyOf(result);
+        return rec != null;
     }
 
-    static Recording audio(UUID listener, UUID speaker) {
-        return speakers.contains(listener) && speakers.contains(speaker) ? LIVE.get(listener) : null;
+    static void signal(Recording rec, String kind, String label) {
+        if (rec != null) rec.event(new Timeline.Event(kind, label.length() > 256 ? label.substring(0,256) : label, "", 0, 0));
+    }
+
+    static Recording audio(UUID listener, UUID speaker, boolean group) {
+        return configured && policy.allowsAudio(listener, speaker, group) ? LIVE.get(listener) : null;
+    }
+
+    private static String voiceNotice(UUID id) {
+        Policy p = policy;
+        if (!configured || !p.allowsAudio(id, id, false)) return "";
+        return p.groups() ? " • Voz gravada, inclusive grupos privados" : " • Voz de proximidade gravada";
+    }
+
+    static void updateSettings(MinecraftServer server, Properties options) throws java.io.IOException {
+        Policy previous = policy;
+        Policy.save(SETTINGS, options);
+        reload();
+        if (previous.groups() != policy.groups() || previous.voiceAll() != policy.voiceAll() ||
+                !previous.voice().equals(policy.voice())) {
+            for (var player : server.getPlayerManager().getPlayerList()) {
+                String notice = voiceNotice(player.getUuid());
+                player.sendMessage(Text.literal("[Take] " + (notice.isEmpty() ? "Gravação da sua voz desativada" :
+                        "Política de gravação" + notice)).formatted(Formatting.GOLD), false);
+            }
+        }
+    }
+
+    private static int smp(ServerCommandSource source) {
+        try {
+            updateSettings(source.getServer(), Policy.smp(Policy.read(SETTINGS)));
+            start(source);
+            source.sendMessage(Text.literal("[Take] Perfil SMP salvo. Todos os jogadores, voz e grupos privados."));
+            return 1;
+        } catch (Exception ex) {
+            LOG.error("SMP settings", ex);
+            source.sendError(Text.literal("Não foi possível salvar take.properties"));
+            return 0;
+        }
     }
 
     public static void register(CommandDispatcher<ServerCommandSource> dispatcher) {
         dispatcher.register(literal("take")
+                .then(literal("smp").requires(Take::controls).executes(ctx -> smp(ctx.getSource())))
+                .then(literal("config").requires(Take::controls).executes(ctx ->
+                        AdminPayload.open(ctx.getSource().getPlayer())))
                 .then(literal("start").requires(Take::controls).executes(ctx -> start(ctx.getSource())))
                 .then(literal("stop").requires(Take::controls).executes(ctx -> stop(ctx.getSource())))
+                .then(literal("mark").requires(Take::controls)
+                        .then(net.minecraft.server.command.CommandManager.argument("label",
+                                com.mojang.brigadier.arguments.StringArgumentType.greedyString()).executes(ctx -> {
+                            String label = ctx.getArgument("label", String.class);
+                            LIVE.values().forEach(r -> signal(r, "manual", label));
+                            ctx.getSource().sendMessage(Text.literal("[Take] " + label + " • " + LIVE.size()));
+                            return LIVE.size();
+                        })))
+                .then(literal("clip").requires(Take::controls).executes(ctx -> {
+                    LIVE.values().forEach(r -> signal(r, "manual", "Instant replay"));
+                    ctx.getSource().sendMessage(Text.literal("[Take] Marcado em " + LIVE.size() + " câmeras."));
+                    return LIVE.size();
+                }))
+                .then(literal("diagnostics").requires(Take::controls).executes(ctx -> {
+                    ctx.getSource().sendMessage(Text.literal(dashboard() + " • replays-private/costs.csv"));
+                    Thread.startVirtualThread(() -> {
+                        try {
+                            Files.createDirectories(ROOT);
+                            Files.writeString(ROOT.resolve("costs.csv"), Costs.report());
+                        } catch (Exception ex) { LOG.error("Diagnostics", ex); }
+                    });
+                    return 1;
+                }))
                 .then(literal("status").executes(ctx -> status(ctx.getSource()))));
     }
 
-    private static boolean controls(ServerCommandSource source) {
+    static boolean controls(ServerCommandSource source) {
         var server = source.getServer();
         var player = source.getPlayer();
         if (server == null) return false;
-        if (server.isDedicated()) return source.hasPermissionLevel(2);
-        return player != null && server.isHost(player.getGameProfile());
+        if (player == null) return source.getEntity() == null && source.hasPermissionLevel(4);
+        return operator(player);
+    }
+
+    static boolean operator(ServerPlayerEntity player) {
+        var server = player.getServerWorld().getServer();
+        return (!server.isDedicated() && server.isHost(player.getGameProfile())) ||
+                server.getPlayerManager().getOpList().get(player.getGameProfile()) != null;
     }
 
     private static int start(ServerCommandSource source) {
@@ -127,7 +241,13 @@ public final class Take implements ModInitializer {
         int count = 0;
         for (var player : source.getServer().getPlayerManager().getPlayerList()) {
             PlayerView view = VIEWS.get(player.getUuid());
-            if (view != null && begin(view, player, true)) count++;
+            Recording rec = LIVE.get(player.getUuid());
+            if (rec != null && rec.smart && rec.active()) {
+                rec.smart = false;
+                signal(rec, "manual", "Start");
+                count++;
+            }
+            else if (view != null && begin(view, player, true)) count++;
         }
         source.sendMessage(Text.literal("[Take] Novas gravações: " + count + ". Quem entrar também será gravado."));
         return count;
@@ -135,6 +255,7 @@ public final class Take implements ModInitializer {
 
     private static int stop(ServerCommandSource source) {
         manual = false;
+        rearm.clear();
         int count = LIVE.size();
         LIVE.forEach((id, rec) -> {
             LIVE.remove(id, rec);
@@ -152,7 +273,7 @@ public final class Take implements ModInitializer {
         var player = source.getPlayer();
         Recording rec = player == null ? null : LIVE.get(player.getUuid());
         String own = player == null ? "" : rec == null || !rec.active() ? "Sua câmera está desligada. "
-                : rec.committed ? "Sua câmera está gravando. " : "Preparando sua gravação. ";
+                : rec.buffering ? "Buffer inteligente ativo. " : rec.committed ? "Sua câmera está gravando. " : "Preparando sua gravação. ";
         String destination = !source.getServer().isDedicated() ? " ZIPs em flashback/replays." : " Dados em replays-private.";
         source.sendMessage(Text.literal("[Take] " + own + "Câmeras ativas: " + LIVE.size() + "."
                 + (Boolean.FALSE.equals(manual) ? " Início automático pausado." : "")
@@ -174,11 +295,13 @@ public final class Take implements ModInitializer {
             Recording rec = channel.attr(KEY).getAndSet(null);
             if (rec != null) {
                 LIVE.remove(id, rec);
-                rec.stop(null);
+                rec.finish("leave", rec.timeline.name);
             }
         });
-        boolean automatic = players.contains(id) || (!server.isDedicated() && integrated);
+        boolean automatic = configured && policy.accepts(id, server.isDedicated());
         if (manual != null ? manual : automatic) begin(view, player, false);
+        if (!LIVE.containsKey(id) && !voiceNotice(id).isEmpty())
+            notify(server, id, "Outras perspectivas podem incluir sua voz" + voiceNotice(id));
     }
 
     private static boolean begin(PlayerView view, ServerPlayerEntity player, boolean resume) {
@@ -193,10 +316,13 @@ public final class Take implements ModInitializer {
             return false;
         }
         try {
-            if (pack == null) pack = new ChunkPack(ROOT.resolve("run-" + UUID.randomUUID()));
+            if (pack == null) pack = new ChunkPack(ROOT.resolve("run-" + UUID.randomUUID()), policy.zstd());
             ChunkPack storage = pack;
             if (config == null) config = Snapshot.config(server);
             Recording rec = new Recording(id, config, Snapshot.local(player));
+            rec.timeline = new Timeline(player.getGameProfile().getName(), server.getTicks() - (resume ? 1 : 0));
+            rec.policy = policy;
+            rec.smart = rec.buffering = policy.mode() == Policy.Mode.SMART && !Boolean.TRUE.equals(manual);
             if (resume) {
                 view.resume(rec);
                 rec.resume(Snapshot.seed(player, rec));
@@ -217,6 +343,15 @@ public final class Take implements ModInitializer {
             Thread writer = Thread.ofVirtual().name("take-" + id).unstarted(() -> {
                 try {
                     Path session = rec.write(storage);
+                    if (session == null) {
+                        if (rec.fault() != null) {
+                            Costs.ERRORS.add(1);
+                            notify(server, id, "Falha no buffer inteligente. Consulte o log.");
+                        }
+                        return;
+                    }
+                    if (rec.timeline.shortened) notify(server, id, "Histórico reduzido pelo limite de memória.");
+                    rec.timeline.save(session, id, export ? "Take-" + title + ".zip" : "", rec.partial);
                     if (rec.fault() != null) notify(server, id, "Gravação parcial. Consulte o log.");
                     if (export) {
                         EXPORT_SLOT.acquireUninterruptibly();
@@ -230,6 +365,9 @@ public final class Take implements ModInitializer {
                         } finally { EXPORT_SLOT.release(); }
                     } else notify(server, id, "Gravação salva em replays-private.");
                 } catch (Exception | LinkageError ex) {
+                    Costs.ERRORS.add(1);
+                    health = "Erro de gravação";
+                    history("ERROR " + id + " " + ex);
                     LOG.error("Recording or export failed for {}. Check replays-private", id, ex);
                     notify(server, id, "Falha ao gravar ou exportar. Verifique replays-private e o log.");
                 } finally {
@@ -260,11 +398,25 @@ public final class Take implements ModInitializer {
         return id.getNamespace().equals("minecraft") && WORLD.contains(id.getPath());
     }
 
-    public static void encoded(Channel channel, Packet<?> packet, ByteBuf bytes) {
+    static void observe(Channel channel, Packet<?> packet) {
+        if (!(packet instanceof EntitySpawnS2CPacket || packet instanceof ExperienceOrbSpawnS2CPacket ||
+                packet instanceof EntitiesDestroyS2CPacket || packet instanceof ChunkDataS2CPacket ||
+                packet instanceof UnloadChunkS2CPacket || packet instanceof GameJoinS2CPacket ||
+                packet instanceof PlayerRespawnS2CPacket)) return;
         if (channel.hasAttr(PlayerView.KEY)) {
             var view = channel.attr(PlayerView.KEY).get();
             if (view != null) view.observe(packet);
         }
+    }
+
+    public static void encoded(Channel channel, Packet<?> packet, ByteBuf bytes) {
+        long start = Costs.start();
+        try { capture(channel, packet, bytes); }
+        finally { Costs.PACKET.end(start, bytes == null ? 0 : bytes.readableBytes()); }
+    }
+
+    private static void capture(Channel channel, Packet<?> packet, ByteBuf bytes) {
+        observe(channel, packet);
         if (!channel.hasAttr(KEY)) return;
         Recording rec = channel.attr(KEY).get();
         if (rec == null || !rec.active()) return;
@@ -279,10 +431,13 @@ public final class Take implements ModInitializer {
             }
             if (!allowed(packet)) return;
             if (packet instanceof ChunkDataS2CPacket p) {
+                long start = Costs.start();
                 byte[] data = LIVE.size() > 1 ? CHUNKS.share(bytes) : ChunkCache.copy(bytes);
+                Costs.CHUNK_COPY.end(start, data.length);
                 rec.terrain(Archive.CHUNK, ChunkPos.toLong(p.getChunkX(), p.getChunkZ()), data);
                 return;
             }
+            long start = Costs.start();
             byte[] data = ChunkCache.copy(bytes);
             if (packet instanceof EntitySpawnS2CPacket p) rec.tracked.add(p.getEntityId());
             if (packet instanceof ExperienceOrbSpawnS2CPacket p) rec.tracked.add(p.getEntityId());
@@ -306,6 +461,9 @@ public final class Take implements ModInitializer {
                 }
                 rec.packet(data, packet instanceof GameJoinS2CPacket);
             }
+            if (packet instanceof LightUpdateS2CPacket) Costs.LIGHT.end(start, data.length);
+            else if (packet instanceof BlockUpdateS2CPacket || packet instanceof BlockEntityUpdateS2CPacket ||
+                    packet instanceof SectionAccess) Costs.BLOCK.end(start, data.length);
         } catch (RuntimeException ex) {
             rec.stop("packet error");
             LOG.error("Packet capture failed", ex);
@@ -319,6 +477,18 @@ public final class Take implements ModInitializer {
 
     public static void tick(MinecraftServer server) {
         for (Runnable notice; (notice = notices.poll()) != null;) notice.run();
+        if (!rearm.isEmpty()) {
+            for (var it = rearm.iterator(); it.hasNext() && WRITERS.size() < 16;) {
+                UUID id = it.next();
+                it.remove();
+                var player = server.getPlayerManager().getPlayer(id);
+                if (player != null && !LIVE.containsKey(id) && manual == null &&
+                        policy.accepts(id, server.isDedicated())) {
+                    PlayerView view = VIEWS.get(id);
+                    if (view != null) begin(view, player, true);
+                }
+            }
+        }
         if (LIVE.isEmpty()) return;
         boolean seeded = false;
         int refreshBudget = 2;
@@ -335,9 +505,21 @@ public final class Take implements ModInitializer {
             var player = server.getPlayerManager().getPlayer(id);
             if (player == null) continue;
             try {
-                if (rec.committed && !rec.announced) {
+                if (rec.expired()) {
+                    LIVE.remove(id, rec);
+                    rec.stop(null);
+                    if (rec.smart && manual == null) rearm.add(id);
+                    continue;
+                }
+                if (rec.submitted % 20 == 0 || rec.sampleWorld != player.getWorld().getRegistryKey()) {
+                    rec.sampleWorld = player.getWorld().getRegistryKey();
+                    rec.event(new Timeline.Event("sample", "", player.getWorld().getRegistryKey().getValue().toString(),
+                            player.getX(), player.getZ()));
+                }
+                if ((rec.committed || rec.buffering) && !rec.announced) {
                     rec.announced = true;
-                    Text text = Text.literal("● Take — gravando sua perspectiva").formatted(Formatting.RED);
+                    Text text = Text.literal((rec.buffering ? "● Take — buffer inteligente ativo" :
+                            "● Take — gravando sua perspectiva") + voiceNotice(id)).formatted(Formatting.RED);
                     player.sendMessage(text, true);
                     player.sendMessage(text, false);
                 }
@@ -357,10 +539,14 @@ public final class Take implements ModInitializer {
                         Snapshot.refresh(player, rec, key, Segments.REFRESH);
                     }
                 }
+                long motionStart = Costs.start();
                 var position = Snapshot.move(player, rec.takeMoved(), rec.motion);
+                Costs.ENTITY.end(motionStart, position == null ? 0 : position.length);
                 Segments.Seed seed = null;
                 if (!seeded && rec.rotationRequested && rec.dimension == player.getWorld().getRegistryKey()) {
+                    long start = Costs.start();
                     seed = Snapshot.seed(player, rec);
+                    Costs.SNAPSHOT.end(start, seed.weight());
                     seeded = true;
                 }
                 synchronized (rec) {
@@ -376,7 +562,7 @@ public final class Take implements ModInitializer {
     }
 
     public static void shutdown() {
-        LIVE.values().forEach(rec -> rec.stop(null));
+        LIVE.values().forEach(rec -> rec.finish("leave", rec.timeline.name));
         var workers = new ArrayList<>(WRITERS);
         if (recovery != null) workers.add(recovery);
         for (Thread writer : workers) {
@@ -389,12 +575,23 @@ public final class Take implements ModInitializer {
         }
         LOG.info("Shared {} chunk packets, avoided copying {} bytes", CHUNKS.hits.sum(), CHUNKS.saved.sum());
         if (pack != null) {
-            try { pack.close(); }
+            try {
+                pack.close();
+                if (Files.isDirectory(pack.directory) && WRITERS.isEmpty())
+                    Files.writeString(pack.directory.resolve("closed"), "Take", StandardOpenOption.CREATE_NEW);
+            }
             catch (java.io.IOException ex) { LOG.error("Closing chunk pack", ex); }
             LOG.info("Deduplicated {} raw chunk bytes on disk", pack.reusedBytes());
             pack = null;
         }
+        if (Costs.enabled) {
+            try {
+                Files.createDirectories(ROOT);
+                Files.writeString(ROOT.resolve("costs.csv"), Costs.report());
+            } catch (java.io.IOException ex) { LOG.warn("Cannot write diagnostics", ex); }
+        }
         manual = null;
+        rearm.clear();
         LIVE.clear();
         VIEWS.clear();
         notices.clear();

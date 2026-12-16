@@ -16,7 +16,8 @@ final class Segments implements AutoCloseable {
         }
     }
     private static final class Terrain {
-        final byte[] base;
+        byte[] base;
+        boolean raw;
         final List<byte[]> changes = new ArrayList<>();
         int bytes;
         boolean queued;
@@ -32,6 +33,16 @@ final class Segments implements AutoCloseable {
     private Archive current;
     private Seed pending;
     private int sequence, changeBytes, initialSize;
+    private boolean folding;
+    private long rawBytes;
+
+    long retained() { return rawBytes + changeBytes; }
+    void advance(Seed seed) { pending = seed; }
+    void fold(int type, long key, byte[] bytes) throws IOException {
+        folding = true;
+        try { action(type, key, bytes); }
+        finally { folding = false; }
+    }
 
     Segments(Path root, ChunkPack pack, UUID player, List<byte[]> config, Seed seed,
              ConcurrentLinkedQueue<Long> refresh) {
@@ -43,15 +54,26 @@ final class Segments implements AutoCloseable {
         this.refresh = refresh;
     }
 
-    void begin() throws IOException {
-        var state = new ArrayList<Archive.Item>();
+    private List<Archive.Item> startup;
+    void prepare() throws IOException {
+        startup = new ArrayList<>();
         for (Terrain chunk : visible.values()) {
-            state.add(new Archive.Item(Archive.CHUNK, chunk.base));
-            for (byte[] change : chunk.changes) state.add(new Archive.Item(Archive.GAME, change));
+            if (chunk.raw) {
+                rawBytes -= chunk.base.length;
+                chunk.base = pack.putImmutable(chunk.base);
+                chunk.raw = false;
+            }
+            startup.add(new Archive.Item(Archive.CHUNK, chunk.base));
+            for (byte[] change : chunk.changes) startup.add(new Archive.Item(Archive.GAME, change));
         }
-        state.addAll(pending.entities);
+        startup.addAll(pending.entities);
+    }
+
+    void begin() throws IOException {
+        if (startup == null) prepare();
         current = new Archive(root, player, pack, sequence++);
-        current.start(config, pending.login, pending.local, state);
+        current.start(config, pending.login, pending.local, startup);
+        startup = null;
         initialSize = current.size();
         pending = null;
     }
@@ -70,25 +92,41 @@ final class Segments implements AutoCloseable {
         pending = seed;
     }
 
+    private void emit(int type, byte[] data) throws IOException {
+        if (folding) return;
+        if (startup == null) current.action(type, data);
+        else startup.add(new Archive.Item(type, data));
+    }
+
     void action(int type, long key, byte[] bytes) throws IOException {
-        if (current == null) begin();
+        if (!folding && current == null && startup == null) begin();
         switch (type) {
             case RESET -> {
                 visible.clear();
                 refresh.clear();
                 changeBytes = 0;
-                current.action(Archive.GAME, bytes);
+                rawBytes = 0;
+                emit(Archive.GAME, bytes);
             }
             case FORGET -> {
                 Terrain old = visible.remove(key);
-                if (old != null) changeBytes -= old.bytes;
+                if (old != null) {
+                    changeBytes -= old.bytes;
+                    if (old.raw) rawBytes -= old.base.length;
+                }
             }
             case Archive.CHUNK, REFRESH -> {
                 if (type == REFRESH && !visible.containsKey(key)) return;
-                byte[] ref = pack.put(bytes);
-                Terrain old = visible.put(key, new Terrain(ref));
-                if (old != null) changeBytes -= old.bytes;
-                if (type == Archive.CHUNK) current.action(type, ref);
+                byte[] ref = folding ? bytes : pack.putImmutable(bytes);
+                Terrain next = new Terrain(ref);
+                next.raw = folding;
+                if (folding) rawBytes += bytes.length;
+                Terrain old = visible.put(key, next);
+                if (old != null) {
+                    changeBytes -= old.bytes;
+                    if (old.raw) rawBytes -= old.base.length;
+                }
+                if (type == Archive.CHUNK) emit(type, ref);
             }
             case CHANGE -> {
                 Terrain terrain = visible.get(key);
@@ -101,9 +139,9 @@ final class Segments implements AutoCloseable {
                         terrain.queued = true;
                     }
                 }
-                current.action(Archive.GAME, bytes);
+                emit(Archive.GAME, bytes);
             }
-            default -> current.action(type, bytes);
+            default -> emit(type, bytes);
         }
     }
 

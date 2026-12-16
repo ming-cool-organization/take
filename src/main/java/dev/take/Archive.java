@@ -37,6 +37,7 @@ final class Archive implements AutoCloseable {
                 : String.format(Locale.ROOT, "%08d-%s.take.part", number, id));
         checkpoints = new Checkpoints(temporary);
         file = FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW);
+        if (pack != null) pack.checkpoints.started();
         zip = new ReplayZip(file);
         // Coalesce action headers and small packets before crossing into zlib.
         out = new DataOutputStream(new BufferedOutputStream(new CheckedOutputStream(zip, checksum), 32768));
@@ -61,12 +62,14 @@ final class Archive implements AutoCloseable {
     }
 
     void checkpoint() throws IOException {
+        long start = Costs.start();
         out.flush();
         zip.sync();
-        if (pack != null) pack.sync();
         file.force(true);
-        checkpoints.commit(ticks, out.size(), (int) checksum.getValue());
+        if (pack == null) checkpoints.commit(ticks, out.size(), (int) checksum.getValue());
+        else pack.checkpoints.commit(id, ticks, out.size(), (int) checksum.getValue());
         lastSync = System.nanoTime();
+        Costs.CHECKPOINT.end(start, 0);
     }
     void start(List<byte[]> config, byte[] login, byte[] local) throws IOException {
         start(config, login, local, List.of());
@@ -123,7 +126,8 @@ final class Archive implements AutoCloseable {
                 : temporary.getFileName().toString().replace(".take.part", partial ? ".partial.take" : ".take");
         long stored = Files.size(temporary);
         Files.move(temporary, temporary.resolveSibling(name), StandardCopyOption.ATOMIC_MOVE);
-        checkpoints.remove();
+        if (pack == null) checkpoints.remove();
+        else pack.checkpoints.published();
         org.slf4j.LoggerFactory.getLogger("take").info("Saved {} ({} ticks, {} bytes, {} before ZIP)",
                 name, ticks, stored, out.size());
     }

@@ -33,6 +33,7 @@ class SegmentsTest {
             }));
             for (var f : futures) assertArrayEquals(futures.getFirst().get(), f.get());
             assertEquals(15 * raw.length, pack.reusedBytes());
+            pack.sync();
             long length = Files.size(source);
             for (String name : List.of("one", "two")) {
                 try (var session = open(pack, name)) {
@@ -125,6 +126,35 @@ class SegmentsTest {
             assertEquals(1, in.readInt());
             assertEquals(33, in.readByte());
             assertEquals(4, in.readByte());
+        }
+    }
+
+    @Test void bufferedAndOversizeChunksKeepOffsetsAndChecksums() throws Exception {
+        var samples = List.of(new byte[13], new byte[180000], new byte[4096]);
+        var refs = new ArrayList<byte[]>();
+        var random = new Random(28);
+        try (var pack = new ChunkPack(root)) {
+            for (var data : samples) {
+                random.nextBytes(data);
+                refs.add(pack.put(data));
+            }
+            pack.sync();
+        }
+        try (var file = java.nio.channels.FileChannel.open(root.resolve(ChunkPack.NAME));
+             var reader = new ChunkPack.Reader(file)) {
+            var bytes = new ByteArrayOutputStream();
+            var out = new DataOutputStream(bytes);
+            for (var ref : refs) reader.transfer(ref, out);
+            var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+            for (var sample : samples) assertArrayEquals(sample, in.readNBytes(in.readInt()));
+            assertEquals(-1, in.read());
+            byte[] damaged = refs.getLast().clone();
+            damaged[16] ^= 1;
+            bytes.reset();
+            assertThrows(IOException.class, () -> reader.transfer(damaged, out));
+            assertEquals(0, bytes.size());
+            java.nio.ByteBuffer.wrap(damaged).putInt(12, 2);
+            assertThrows(IOException.class, () -> reader.transfer(damaged, out));
         }
     }
 }

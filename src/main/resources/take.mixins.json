@@ -2,6 +2,7 @@
   "required": true,
   "package": "dev.take.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "CommandMixin", "JoinMixin", "EncoderMixin", "ServerMixin"],
+  "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "CommandMixin", "JoinMixin", "EncoderMixin", "ServerMixin", "EventMixin", "PayloadMixin", "AdminServerMixin"],
+  "client": ["ClientMixin", "KeyboardMixin", "OptionsMixin", "AdminClientMixin"],
   "injectors": {"defaultRequire": 1}
 }

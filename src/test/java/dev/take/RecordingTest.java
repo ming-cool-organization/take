@@ -30,8 +30,8 @@ class RecordingTest {
         Recording rec = session();
         byte[] samples = {42};
         boolean[] closed = {false};
-        rec.voice(UUID.randomUUID(), samples, false, 10, id -> new Recording.Decoder() {
-            public byte[] decode(byte[] opus, boolean whisper, float distance) { return opus; }
+        rec.voice(UUID.randomUUID(), samples, false, false, 10, id -> new Recording.Decoder() {
+            public byte[] decode(byte[] opus, boolean group, boolean whisper, float distance) { return opus; }
             public void close() { closed[0] = true; }
         });
         samples[0] = 0;
@@ -64,7 +64,7 @@ class RecordingTest {
 
     @Test void decoderFailureKeepsWorld() throws Exception {
         Recording rec = session();
-        rec.voice(UUID.randomUUID(), new byte[]{1}, false, 16, id -> {
+        rec.voice(UUID.randomUUID(), new byte[]{1}, false, false, 16, id -> {
             throw new IllegalStateException("no decoder");
         });
         rec.tick(null);

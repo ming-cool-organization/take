@@ -2,7 +2,7 @@ plugins {
     id 'fabric-loom' version '1.9.2'
 }
 group = 'dev.take'
-version = '0.4.0'
+version = '1.0.0'
 base { archivesName = 'take-1.21.1' }
 
 repositories {
@@ -11,11 +11,16 @@ repositories {
         content { includeGroup 'de.maxhenkel.voicechat' }
     }
 }
+configurations { bundled }
+configurations.implementation.extendsFrom(configurations.bundled)
+
 dependencies {
+    bundled 'com.github.luben:zstd-jni:1.6.0-2'
     minecraft "com.mojang:minecraft:${minecraft_version}"
     mappings "net.fabricmc:yarn:${yarn_mappings}:v2"
     modImplementation "net.fabricmc:fabric-loader:${loader_version}"
     compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.5.27'
+    testImplementation 'de.maxhenkel.voicechat:voicechat-api:2.5.27'
     testImplementation "net.fabricmc:fabric-loader-junit:${loader_version}"
     testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
@@ -43,4 +48,23 @@ tasks.register('chunkBench', JavaExec) {
     mainClass = 'dev.take.ChunkBench'
     jvmArgs '-Xms256m', '-Xmx256m'
 }
-jar { manifest { attributes 'Main-Class': 'dev.take.Export' } }
+jar {
+    manifest { attributes 'Main-Class': 'dev.take.Export' }
+    from({ configurations.bundled.collect { zipTree(it) } }) {
+        exclude 'META-INF/**', 'module-info.class'
+    }
+}
+
+tasks.register('pipelineBench', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.take.PipelineBench'
+    workingDir = file('build/pipelineBench')
+    doFirst { workingDir.mkdirs() }
+    args project.hasProperty('corpus') ? file(project.property('corpus')).absolutePath : '',
+            project.findProperty('exports') ?: (Runtime.runtime.availableProcessors() >= 6 ? '2' : '1')
+    systemProperty 'take.deflate', project.hasProperty('deflate')
+    systemProperty 'take.profile', project.hasProperty('metrics')
+    systemProperty 'take.profileIO', project.hasProperty('profileIO')
+    jvmArgs '-Xms512m', '-Xmx512m'
+}

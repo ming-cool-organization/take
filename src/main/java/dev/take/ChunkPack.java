@@ -1,6 +1,10 @@
 package dev.take;
 
 import java.io.*;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAdder;
+import com.github.luben.zstd.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
@@ -29,44 +33,89 @@ final class ChunkPack implements AutoCloseable {
     private final ConcurrentLinkedQueue<Compressor> idle = new ConcurrentLinkedQueue<>();
     private final ConcurrentMap<ByteBuffer, CompletableFuture<byte[]>> flights = new ConcurrentHashMap<>();
 
-    private static final class Compressor {
-        final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
-        final ByteArrayOutputStream compressed = new ByteArrayOutputStream(8192);
-        final byte[] buffer = new byte[8192];
+    private final class Compressor {
+        final ZstdCompressCtx ctx = zstd ? new ZstdCompressCtx().setLevel(1) : null;
+        final Deflater deflater = zstd ? null : new Deflater(Deflater.BEST_SPEED);
+        void close() { if (ctx != null) ctx.close(); else deflater.end(); }
+        byte[] buffer = new byte[8192];
 
         ByteBuffer run(byte[] data) {
-            compressed.reset();
+            if (ctx != null) {
+                int bound = Math.toIntExact(Zstd.compressBound(data.length));
+                if (buffer.length < bound) buffer = new byte[Math.max(bound, 65536)];
+                int n = ctx.compressByteArray(buffer, 0, buffer.length, data, 0, data.length);
+                return ByteBuffer.wrap(buffer, 0, n);
+            }
+            int size = 0;
             deflater.reset();
             deflater.setInput(data);
             deflater.finish();
             while (!deflater.finished()) {
-                int n = deflater.deflate(buffer);
-                compressed.write(buffer, 0, n);
+                if (size == buffer.length) buffer = Arrays.copyOf(buffer, size * 2);
+                size += deflater.deflate(buffer, size, buffer.length - size);
             }
-            return ByteBuffer.wrap(compressed.toByteArray());
+            return ByteBuffer.wrap(buffer, 0, size);
         }
     }
 
     final Path directory;
+    final Checkpoints.Group checkpoints = new Checkpoints.Group(this);
     private FileChannel file;
-    private long synced;
-    private long reused;
+    private final ByteBuffer writes = ByteBuffer.allocate(65536);
+    private long end, synced;
+    private IOException failure;
+    private final LongAdder reused = new LongAdder();
+    private record Shared(WeakReference<byte[]> source, byte[] ref) {}
+    private final AtomicReferenceArray<Shared> shared = new AtomicReferenceArray<>(512);
 
-    ChunkPack(Path directory) { this.directory = directory; }
+    final boolean zstd;
+    ChunkPack(Path directory) { this(directory, true); }
+    ChunkPack(Path directory, boolean preferZstd) {
+        this.directory = directory;
+        boolean available = false;
+        if (preferZstd) {
+            try { available = Zstd.compressBound(1) > 0; }
+            catch (LinkageError | RuntimeException unsupported) {
+                System.err.println("Take: Zstandard unavailable, using Deflate. " + unsupported);
+            }
+        }
+        zstd = available;
+    }
 
-    static byte[] hash(byte[] data) {
-        try { return MessageDigest.getInstance("SHA-256").digest(data); }
+    private static final ThreadLocal<MessageDigest> SHA = ThreadLocal.withInitial(() -> {
+        try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    });
+
+    static byte[] hash(byte[] data) { return SHA.get().digest(data); }
+
+    // Only for immutable Take-owned copies. The identity hit skips even SHA-256, while
+    // equal but separately allocated packets still take the full content-based path.
+    byte[] putImmutable(byte[] data) throws IOException {
+        int slot = System.identityHashCode(data) & (shared.length() - 1);
+        Shared known = shared.get(slot);
+        if (known != null && known.source.refersTo(data)) {
+            reused.add(data.length);
+            Costs.REUSED.add(data.length);
+            Costs.IDENTITY.add(data.length);
+            return known.ref;
+        }
+        byte[] ref = put(data);
+        shared.set(slot, new Shared(new WeakReference<>(data), ref));
+        return ref;
     }
 
     byte[] put(byte[] data) throws IOException {
         if (data.length == 0 || data.length > MAX_PACKET) throw new IOException("Invalid chunk size");
+        long start = Costs.start();
         ByteBuffer key = ByteBuffer.wrap(hash(data));
+        Costs.HASH.end(start, data.length);
         lock.lock();
         try {
             byte[] known = recent.get(key);
             if (known != null) {
-                reused += data.length;
+                reused.add(data.length);
+                Costs.REUSED.add(data.length);
                 return known;
             }
         } finally { lock.unlock(); }
@@ -77,8 +126,8 @@ final class ChunkPack implements AutoCloseable {
         if (pending != null) {
             try {
                 byte[] result = pending.join();
-                lock.lock();
-                try { reused += data.length; } finally { lock.unlock(); }
+                reused.add(data.length);
+                Costs.REUSED.add(data.length);
                 return result;
             } catch (CompletionException ex) { throw new IOException("Shared append failed", ex.getCause()); }
         }
@@ -94,71 +143,145 @@ final class ChunkPack implements AutoCloseable {
 
     private byte[] append(ByteBuffer key, byte[] data) throws IOException {
         budget.acquireUninterruptibly();
-        ByteBuffer payload;
         try {
             Compressor worker = idle.poll();
             if (worker == null) worker = new Compressor();
-            try { payload = worker.run(data); }
+            try {
+                long start = Costs.start();
+                ByteBuffer encoded = worker.run(data);
+                Costs.COMPRESS.end(start, data.length);
+                return store(key, data.length, encoded);
+            }
             finally {
-                if (data.length > 256 * 1024) worker.deflater.end();
+                if (data.length > 256 * 1024) worker.close();
                 else idle.add(worker);
             }
         } finally { budget.release(); }
+    }
+
+    private void flush() throws IOException {
+        writes.flip();
+        while (writes.hasRemaining()) file.write(writes);
+        writes.clear();
+    }
+
+    private byte[] store(ByteBuffer key, int length, ByteBuffer payload) throws IOException {
         lock.lock();
         try {
+            if (failure != null) throw new IOException("Chunk pack unavailable", failure);
             byte[] known = recent.get(key);
             if (known != null) {
-                reused += data.length;
+                reused.add(length);
+                Costs.REUSED.add(length);
                 return known;
             }
             if (file == null) {
                 Files.createDirectories(directory);
                 file = FileChannel.open(directory.resolve(NAME), CREATE_NEW, WRITE);
             }
-            byte[] ref = ByteBuffer.allocate(REF_SIZE).putLong(file.position()).putInt(payload.remaining())
-                    .putInt(data.length).put(key.array()).array();
-            while (payload.hasRemaining()) file.write(payload);
+            // The sign bit selects the codec. Legacy references always have positive sizes.
+            long start = Costs.start();
+            int size = payload.remaining();
+            byte[] ref = ByteBuffer.allocate(REF_SIZE).putLong(end).putInt(zstd ? -size : size)
+                    .putInt(length).put(key.array()).array();
+            end += payload.remaining();
+            if (writes.remaining() < payload.remaining()) flush();
+            if (payload.remaining() <= writes.capacity()) writes.put(payload);
+            else while (payload.hasRemaining()) file.write(payload);
+            Costs.WRITE.end(start, size);
             recent.put(key, ref);
             return ref;
+        } catch (IOException ex) {
+            failure = ex;
+            throw ex;
         } finally { lock.unlock(); }
     }
 
     void sync() throws IOException {
         lock.lock();
         try {
-            if (file != null && file.position() != synced) {
-                file.force(true);
-                synced = file.position();
+            if (failure != null) throw new IOException("Chunk pack unavailable", failure);
+            if (end != synced) {
+                try {
+                    flush();
+                    file.force(true);
+                    synced = end;
+                } catch (IOException ex) {
+                    failure = ex;
+                    throw ex;
+                }
             }
         } finally { lock.unlock(); }
     }
 
-    long reusedBytes() { return reused; }
+    long reusedBytes() { return reused.sum(); }
 
-    static byte[] read(FileChannel file, byte[] ref) throws IOException {
-        ByteBuffer fields = ByteBuffer.wrap(ref);
-        long offset = fields.getLong();
-        int compressed = fields.getInt(), length = fields.getInt();
-        if (offset < 0 || compressed <= 0 || compressed > MAX_PACKET + 65536 ||
-                length <= 0 || length > MAX_PACKET || offset > file.size() - compressed)
-            throw new IOException("Invalid chunk reference at " + offset);
-        ByteBuffer input = ByteBuffer.allocate(compressed);
-        while (input.hasRemaining()) {
-            if (file.read(input, offset + input.position()) < 0) throw new EOFException();
+    /** One decoder per export. No packet buffer escapes into the next iteration. */
+    static final class Reader implements AutoCloseable {
+        private final FileChannel file;
+        private ZstdDecompressCtx ctx;
+        private final Inflater inflater = new Inflater();
+        private ByteBuffer input = ByteBuffer.allocate(8192);
+        private byte[] data = new byte[32768];
+
+        Reader(FileChannel file) { this.file = file; }
+
+        void transfer(byte[] ref, DataOutputStream out) throws IOException {
+            ByteBuffer fields = ByteBuffer.wrap(ref);
+            long offset = fields.getLong();
+            int encoded = fields.getInt(), length = fields.getInt();
+            int compressed = Math.abs(encoded);
+            if (offset < 0 || compressed <= 0 || compressed > MAX_PACKET + 65536 ||
+                    length <= 0 || length > MAX_PACKET || offset > Long.MAX_VALUE - compressed)
+                throw new IOException("Invalid chunk reference at " + offset);
+            if (input.capacity() < compressed) input = ByteBuffer.allocate(Math.max(compressed, 65536));
+            input.clear().limit(compressed);
+            while (input.hasRemaining()) {
+                if (file.read(input, offset + input.position()) < 0) throw new EOFException();
+            }
+            if (data.length <= length) data = new byte[Math.max(length + 1, 65536)];
+            long start = Costs.start();
+            if (encoded < 0) {
+                try {
+                    if (ctx == null) ctx = new ZstdDecompressCtx();
+                    if (ctx.decompressByteArray(data, 0, length, input.array(), 0, compressed) != length)
+                        throw new IOException("Invalid Zstandard chunk at " + offset);
+                } catch (RuntimeException | LinkageError ex) {
+                    throw new IOException("Cannot decode Zstandard chunk at " + offset, ex);
+                }
+            } else {
+                inflater.reset();
+                inflater.setInput(input.array(), 0, compressed);
+                try {
+                    // An extra byte detects streams larger than the declared packet.
+                    int decoded = 0;
+                    while (!inflater.finished() && decoded <= length) {
+                        int n = inflater.inflate(data, decoded, length + 1 - decoded);
+                        if (n == 0) break;
+                        decoded += n;
+                    }
+                    if (decoded != length || !inflater.finished() || inflater.getRemaining() != 0)
+                        throw new IOException("Invalid compressed chunk at " + offset);
+                } catch (DataFormatException ex) {
+                    throw new IOException("Corrupt chunk at " + offset, ex);
+                }
+            }
+            Costs.DECOMPRESS.end(start, length);
+            MessageDigest digest = SHA.get();
+            digest.update(data, 0, length);
+            if (!Arrays.equals(ref, 16, REF_SIZE, digest.digest(), 0, 32))
+                throw new IOException("Chunk checksum mismatch at " + offset);
+            out.writeInt(length);
+            out.write(data, 0, length);
         }
-        byte[] data = new byte[length];
-        try (var in = new InflaterInputStream(new ByteArrayInputStream(input.array()))) {
-            if (in.readNBytes(data, 0, length) != length || in.read() != -1 ||
-                    !Arrays.equals(ref, 16, REF_SIZE, hash(data), 0, 32))
-                throw new IOException("Corrupt chunk at " + offset);
-        }
-        return data;
+
+        @Override public void close() { inflater.end(); if (ctx != null) ctx.close(); }
     }
 
     @Override public void close() throws IOException {
-        for (Compressor worker : idle) worker.deflater.end();
+        for (Compressor worker : idle) worker.close();
         idle.clear();
-        if (file != null) file.close();
+        try (checkpoints; var channel = file) { sync(); }
         recent.clear();
     }
 }
