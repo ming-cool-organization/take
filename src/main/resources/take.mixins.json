@@ -3,6 +3,7 @@
   "package": "dev.take.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "CommandMixin", "JoinMixin", "EncoderMixin", "ServerMixin", "EventMixin", "PayloadMixin", "AdminServerMixin"],
-  "client": ["ClientMixin", "KeyboardMixin", "OptionsMixin", "AdminClientMixin"],
+  "client": ["ClientMixin", "KeyboardMixin", "OptionsMixin", "AdminClientMixin", "TimelineMixin",
+    "VoicePlaybackMixin", "ExportOptionsMixin", "ExportJobMixin", "ExportCameraMixin"],
   "injectors": {"defaultRequire": 1}
 }

@@ -461,6 +461,7 @@ public final class Take implements ModInitializer {
                 }
                 rec.packet(data, packet instanceof GameJoinS2CPacket);
             }
+            if (packet instanceof PlayerRespawnS2CPacket) rec.refreshPlayer.set(true);
             if (packet instanceof LightUpdateS2CPacket) Costs.LIGHT.end(start, data.length);
             else if (packet instanceof BlockUpdateS2CPacket || packet instanceof BlockEntityUpdateS2CPacket ||
                     packet instanceof SectionAccess) Costs.BLOCK.end(start, data.length);
@@ -525,10 +526,26 @@ public final class Take implements ModInitializer {
                 }
                 if (rec.dimension == player.getWorld().getRegistryKey()) {
                     if (terrainBudget > 0 && !rec.initialChunks.isEmpty() && rec.canBackfill()) {
+                        // Fill the player's surroundings first, within the shared tick budget.
+                        var center = player.getChunkPos();
+                        if (rec.initialChunks.contains(center.toLong())) {
+                            Snapshot.refresh(player, rec, center.toLong(), Archive.CHUNK);
+                            terrainBudget--;
+                        }
+                        for (int dx = -1; dx <= 1 && terrainBudget > 0; dx++) {
+                            for (int dz = -1; dz <= 1 && terrainBudget > 0; dz++) {
+                                if (dx == 0 && dz == 0) continue;
+                                long key = ChunkPos.toLong(center.x + dx, center.z + dz);
+                                if (rec.initialChunks.contains(key)) {
+                                    Snapshot.refresh(player, rec, key, Archive.CHUNK);
+                                    terrainBudget--;
+                                }
+                            }
+                        }
                         var initial = rec.initialChunks.iterator();
                         while (terrainBudget > 0 && initial.hasNext()) {
                             long chunk = initial.next();
-                            if (!rec.initialChunks.remove(chunk)) continue;
+                            if (!rec.initialChunks.contains(chunk)) continue;
                             Snapshot.refresh(player, rec, chunk, Archive.CHUNK);
                             terrainBudget--;
                         }
@@ -539,6 +556,8 @@ public final class Take implements ModInitializer {
                         Snapshot.refresh(player, rec, key, Segments.REFRESH);
                     }
                 }
+                if (rec.dimension == player.getWorld().getRegistryKey() && rec.refreshPlayer.getAndSet(false))
+                    Snapshot.refreshPlayer(player, rec);
                 long motionStart = Costs.start();
                 var position = Snapshot.move(player, rec.takeMoved(), rec.motion);
                 Costs.ENTITY.end(motionStart, position == null ? 0 : position.length);

@@ -88,7 +88,11 @@ public final class TakeScreen extends Screen {
     }
 
     @Override public void close() {
-        if (dirty() && !confirming) { confirming = true; clearAndInit(); return; }
+        if (dirty()) {
+            confirming = !confirming;
+            clearAndInit();
+            return;
+        }
         client.setScreen(parent);
     }
     @Override public boolean shouldPause() { return false; }
@@ -192,8 +196,8 @@ public final class TakeScreen extends Screen {
                 heading("Configuração do servidor", "Escolha um perfil para começar.");
                 action("Usar perfil SMP", () -> {
                     settings.putAll(Policy.smp(settings));
-                    message = "Perfil SMP preparado. Aplique para salvar.";
                     navigate(Page.RECORD);
+                    message = "Perfil SMP preparado com voz e grupos privados. Aplique para salvar.";
                 });
                 heading("Gravação", "Configure câmeras e regras automáticas.");
                 action("Configurar gravação", () -> navigate(Page.RECORD));
@@ -215,7 +219,10 @@ public final class TakeScreen extends Screen {
                 });
             }
             case VOICE -> {
-                heading("Gravação de voz", "Os jogadores recebem um aviso de gravação.");
+                boolean silent = !Boolean.parseBoolean(settings.getProperty("voiceAll"))
+                        && settings.getProperty("voice", "").isBlank();
+                heading("Gravação de voz", silent ? "Voz desativada. Ative Voz de todos ou informe os UUIDs."
+                        : "Os jogadores recebem um aviso de gravação.");
                 toggle("Voz de todos", "Inclui os jogadores autorizados pelo servidor.", "voiceAll");
                 toggle("Grupos privados", "Inclui conversas recebidas no grupo.", "groups");
                 field("UUIDs de voz", "Usados quando Voz de todos está desligada.", "voice");
@@ -292,6 +299,7 @@ public final class TakeScreen extends Screen {
         int at = row(30);
         if (visible(at, 24)) {
             var input = addDrawableChild(new TextFieldWidget(textRenderer, x, at, w, 22, Text.literal("Buscar replays")));
+            input.setMaxLength(256);
             input.setText(query);
             input.setPlaceholder(Text.literal("Jogador, data ou evento…"));
             input.setChangedListener(value -> query = value);

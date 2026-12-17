@@ -1,6 +1,7 @@
 package dev.take;
 
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
@@ -49,10 +50,12 @@ final class Recording {
     final ConcurrentLinkedQueue<Long> refresh = new ConcurrentLinkedQueue<>();
     final Set<Integer> tracked = ConcurrentHashMap.newKeySet();
     volatile Object dimension;
+    final java.util.concurrent.atomic.AtomicBoolean refreshPlayer = new java.util.concurrent.atomic.AtomicBoolean(true);
     Object sampleWorld;
     volatile boolean rotationRequested;
     private ChunkPack pack;
     final Set<Long> initialChunks = ConcurrentHashMap.newKeySet();
+    private final LongOpenHashSet atStart = new LongOpenHashSet();
     private List<Archive.Item> initialState = List.of();
     volatile boolean committed;
     boolean announced;
@@ -140,6 +143,8 @@ final class Recording {
     private boolean resuming;
     void resume(Segments.Seed seed) {
         resuming = true;
+        atStart.addAll(initialChunks);
+        refreshPlayer.set(false);
         initialState = seed.entities();
         packet(seed.login(), true);
     }
@@ -156,10 +161,22 @@ final class Recording {
 
     synchronized boolean canBackfill() { return pending < LIMIT / 4; }
 
+    // Netty can unload a chunk or replace it while the server thread encodes the snapshot.
+    synchronized void completeRefresh(int type, long key, byte[] data, Object world) {
+        if (dimension != world || (type == Archive.CHUNK && !initialChunks.contains(key))) return;
+        terrain(type, key, data);
+    }
+
     synchronized void terrain(int type, long key, byte[] data) {
         if (!login || closing) return;
-        if (type == Segments.RESET) initialChunks.clear();
-        if (type == Segments.FORGET) initialChunks.remove(key);
+        if (type == Segments.RESET) {
+            initialChunks.clear();
+            atStart.clear();
+        }
+        if (type == Segments.FORGET) {
+            initialChunks.remove(key);
+            atStart.remove(key);
+        }
         if (type == Archive.CHUNK) {
             // Local connections can send the entire view in one burst. Rebuild pending
             // terrain from loaded chunks on the server thread when the writer catches up.
@@ -168,6 +185,7 @@ final class Recording {
                 return;
             }
             initialChunks.remove(key);
+            if (atStart.remove(key)) type = Segments.INITIAL;
         }
         offer(new Terrain(type, data, key));
     }
@@ -245,6 +263,8 @@ final class Recording {
                 initialState = List.of();
                 boolean requested = false;
                 boolean audioFailed = false;
+                var retryAfter = new HashMap<UUID, Integer>();
+                int audioTick = 0;
                 Frame frame;
                 while ((frame = next()) != null) {
                     if (frame instanceof Event event) {
@@ -258,18 +278,24 @@ final class Recording {
                         continue;
                     }
                     byte[] bytes = frame.data;
+                    if (frame.type == Archive.TICK) audioTick++;
                     if (frame instanceof Voice voice) {
-                        if (audioFailed) continue;
+                        if (audioTick < retryAfter.getOrDefault(voice.speaker, 0)) continue;
+                        if (audio.size() >= 64 && !audio.containsKey(voice.speaker)) {
+                            audioFailed = true;
+                            continue;
+                        }
                         try {
-                            if (audio.size() >= 64 && !audio.containsKey(voice.speaker))
-                                throw new IllegalStateException("Too many voice streams");
                             Decoder decoder = audio.computeIfAbsent(voice.speaker, voice.factory::create);
                             long start = Costs.start();
                             bytes = decoder.decode(bytes, voice.group, voice.whisper, voice.distance);
                             Costs.AUDIO.end(start, bytes.length);
                         } catch (RuntimeException | LinkageError ex) {
-                            LoggerFactory.getLogger("take").error("Disabling audio for {}", player, ex);
+                            if (!audioFailed) LoggerFactory.getLogger("take").warn(
+                                    "Voice decoder failed for {} in replay of {}", voice.speaker, player, ex);
                             audioFailed = true;
+                            retryAfter.put(voice.speaker, audioTick + 20);
+                            closeDecoder(audio.remove(voice.speaker));
                             continue;
                         }
                     }
@@ -308,7 +334,15 @@ final class Recording {
         } finally {
             stop(null);
             queue.clear();
-            audio.values().forEach(Decoder::close);
+            audio.values().forEach(Recording::closeDecoder);
+        }
+    }
+
+    private static void closeDecoder(Decoder decoder) {
+        if (decoder == null) return;
+        try { decoder.close(); }
+        catch (RuntimeException | LinkageError ex) {
+            LoggerFactory.getLogger("take").warn("Cannot release voice decoder", ex);
         }
     }
 }

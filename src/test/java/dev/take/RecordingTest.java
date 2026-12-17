@@ -62,15 +62,26 @@ class RecordingTest {
         }
     }
 
-    @Test void decoderFailureKeepsWorld() throws Exception {
+    @Test void decoderFailureKeepsWorldAndOtherSpeakers() throws Exception {
         Recording rec = session();
         rec.voice(UUID.randomUUID(), new byte[]{1}, false, false, 16, id -> {
             throw new IllegalStateException("no decoder");
+        });
+        rec.voice(UUID.randomUUID(), new byte[]{2}, true, false, 0, id -> new Recording.Decoder() {
+            public byte[] decode(byte[] opus, boolean group, boolean whisper, float distance) { return opus; }
+            public void close() {}
         });
         rec.tick(null);
         rec.stop(null);
         rec.write(dir);
         assertTrue(dir.toFile().list()[0].endsWith(".partial.zip"));
+        try (ZipFile zip = new ZipFile(dir.toFile().listFiles()[0])) {
+            var in = new DataInputStream(zip.getInputStream(zip.getEntry("c0.flashback")));
+            in.readInt();
+            for (int i = in.readUnsignedByte(); i > 0; i--) in.skipNBytes(in.readUnsignedByte());
+            in.skipNBytes(in.readInt());
+            frame(in, Archive.SOUND, 2);
+        }
     }
 
     @Test void overflowIsMarked() throws Exception {
@@ -80,6 +91,21 @@ class RecordingTest {
         assertFalse(rec.active());
         rec.write(dir);
         assertTrue(dir.toFile().list()[0].endsWith(".partial.zip"));
+    }
+
+    @Test void staleTerrainCannotReturnAfterUnloadOrDimensionChange() {
+        var rec = session();
+        Object world = new Object();
+        rec.dimension = world;
+        rec.initialChunks.add(42L);
+        int pending = rec.queued();
+        rec.completeRefresh(Archive.CHUNK, 42L, new byte[]{1}, new Object());
+        assertEquals(pending, rec.queued());
+        assertTrue(rec.initialChunks.contains(42L));
+        rec.terrain(Segments.FORGET, 42L, new byte[0]);
+        rec.completeRefresh(Archive.CHUNK, 42L, new byte[]{1}, world);
+        assertEquals(pending, rec.queued());
+        assertFalse(rec.initialChunks.contains(42L));
     }
 
     @Test void incompleteNeverPublished() {

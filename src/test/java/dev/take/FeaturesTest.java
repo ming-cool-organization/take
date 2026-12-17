@@ -14,7 +14,14 @@ class FeaturesTest {
     @TempDir Path root;
     private final UUID player = UUID.randomUUID();
 
+    @Test void markerIconsCoverAllEventsAndPreferDeaths() {
+        for (String event : Policy.EVENTS) assertNotNull(MarkerIcons.glyph(event + " Alex"));
+        assertSame(MarkerIcons.glyph("death Alex"), MarkerIcons.glyph("combat Steve · death Alex"));
+        assertNull(MarkerIcons.glyph("ordinary Flashback note"));
+    }
+
     @Test void oldAndNewStandalone() throws Exception {
+        var exporter = new Export();
         byte[] data = new byte[64000];
         new Random(7).nextBytes(data);
         for (boolean modern : new boolean[]{false, true}) {
@@ -29,11 +36,13 @@ class FeaturesTest {
                 archive.publish(false);
             }
             Path file = run.resolve("test.zip");
+            assertEquals(1, exporter.write(dir, run.resolve("repeat.zip")));
             var process = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
                     "-jar", System.getProperty("take.jar"), dir.toString(), file.toString()).redirectErrorStream(true).start();
             assertTrue(process.waitFor(20, java.util.concurrent.TimeUnit.SECONDS));
             assertEquals(0, process.exitValue(), new String(process.getInputStream().readAllBytes()));
             try (var zip = new ZipFile(file.toFile())) {
+                assertEquals("take:silent:1", zip.getEntry("c0.flashback").getComment());
                 var in = new DataInputStream(zip.getInputStream(zip.getEntry("level_chunk_caches/0")));
                 assertArrayEquals(data, in.readNBytes(in.readInt()));
             }

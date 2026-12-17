@@ -20,6 +20,37 @@ class VoiceTest {
     private final UUID group = UUID.randomUUID();
     private final Map<Class<?>,Consumer<Object>> handlers = new HashMap<>();
 
+    @Test void voiceClipsKeepTickOffsetsAcrossSilentSegmentsAndCacheHits() throws Exception {
+        var session = dir.resolve("session-voice");
+        try (var pack = new ChunkPack(dir)) {
+            for (int segment = 0; segment < 2; segment++) {
+                try (var archive = new Archive(session, member, pack, segment)) {
+                    archive.start(List.of(), new byte[]{1}, new byte[]{2});
+                    for (int tick = 0; tick < 20; tick++) {
+                        if (segment == 1 && (tick == 1 || tick == 18)) {
+                            archive.action(Archive.SOUND, Snapshot.bytes(buf -> {
+                                buf.writeUuid(speaker);
+                                buf.writeVarInt(960);
+                                buf.writeZero(1920);
+                                buf.writeByte(2);
+                                buf.writeBoolean(false);
+                                buf.writeFloat(48);
+                            }));
+                        }
+                        archive.action(Archive.TICK, new byte[0]);
+                    }
+                    archive.publish(false);
+                }
+            }
+        }
+        var zip = dir.resolve("voices.zip");
+        new Export().write(session, zip);
+        var cache = dir.resolve("cache");
+        var clips = VoiceTracks.read(zip, member, cache);
+        assertEquals(List.of(21, 38), clips.stream().map(VoiceTracks.Clip::tick).toList());
+        assertEquals(clips, VoiceTracks.read(zip, member, cache));
+    }
+
     private static <T> T stub(Class<T> type, Map<String,Object> values) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class[]{type},
                 (proxy, method, args) -> values.get(method.getName())));
@@ -70,6 +101,18 @@ class VoiceTest {
             rec.stop(null);
             Path folder = dir.resolve(rec.player.toString());
             rec.write(folder);
+            var clips = VoiceTracks.read(folder.toFile().listFiles()[0].toPath(), rec.player, dir.resolve("audio"));
+            if (rec.player.equals(other)) {
+                assertTrue(clips.isEmpty());
+            } else {
+                assertEquals(1, clips.size());
+                assertEquals(speaker, clips.getFirst().speaker());
+                assertEquals(0, clips.getFirst().tick());
+                try (var stream = javax.sound.sampled.AudioSystem.getAudioInputStream(clips.getFirst().path().toFile())) {
+                    assertEquals(48000f, stream.getFormat().getSampleRate());
+                    assertArrayEquals(new byte[]{123, 0, (byte)0xbf, (byte)0xfe}, stream.readAllBytes());
+                }
+            }
             try (var zip = new ZipFile(folder.toFile().listFiles()[0])) {
                 var in = new DataInputStream(zip.getInputStream(zip.getEntry("c0.flashback")));
                 in.readInt();
@@ -90,8 +133,10 @@ class VoiceTest {
     }
 
     @Test void legacySelectionAndSmpPreset() throws Exception {
-        var p = (Properties)Policy.DEFAULTS.clone();
-        p.setProperty("voice",speaker + "," + member);
+        assertTrue(Policy.parse(Policy.DEFAULTS).allowsAudio(other, speaker, true));
+        var config = dir.resolve("take.properties");
+        java.nio.file.Files.writeString(config, "voice=" + speaker + "," + member);
+        var p = Policy.read(config);
         assertFalse(Policy.parse(p).allowsAudio(member,speaker,true));
         p.setProperty("groups","true");
         assertTrue(Policy.parse(p).allowsAudio(member,speaker,true));

@@ -1,0 +1,173 @@
+package dev.take;
+
+import java.io.*;
+import java.nio.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.ZipFile;
+
+/** Convert the voice actions of ONE perspective to sparse, timeline-aligned PCM clips. */
+final class VoiceTracks {
+    private static final int RATE = 48000, PER_TICK = RATE / 20;
+    private static final int MAX_SAMPLES = 5760;
+    private static final byte[] SILENCE = new byte[RATE];
+    private final byte[] pcm = new byte[MAX_SAMPLES * 2];
+    private final Map<UUID, Speaker> speakers = new LinkedHashMap<>();
+    private final Path directory;
+    private int tick;
+
+    private VoiceTracks(Path directory) { this.directory = directory; }
+
+    record Clip(UUID speaker, int tick, Path path) {}
+
+    static List<Clip> read(Path source, UUID replay, Path cache) throws IOException {
+        try (var zip = new ZipFile(source.toFile())) {
+            var metadata = zip.getEntry("metadata.json");
+            if (metadata == null) throw new IOException("Missing replay metadata");
+            var checksum = new java.util.zip.CRC32();
+            var segments = new ArrayList<java.util.zip.ZipEntry>();
+            for (int i = 0; ; i++) {
+                var entry = zip.getEntry("c" + i + ".flashback");
+                if (entry == null) break;
+                segments.add(entry);
+                checksum.update(ByteBuffer.allocate(8).putLong(entry.getCrc()).array());
+            }
+            if (segments.isEmpty()) return List.of();
+            Path target = cache.resolve(replay + "-" + checksum.getValue());
+            if (!Files.exists(target)) {
+                Files.createDirectories(cache);
+                Path work = Files.createTempDirectory(cache, "import-");
+                var reader = new VoiceTracks(work);
+                try {
+                    try {
+                        for (var entry : segments) {
+                            // New exports index silent segments in the central directory.
+                            String comment = entry.getComment();
+                            if (comment != null && comment.startsWith("take:silent:")) {
+                                int duration = Integer.parseInt(comment.substring("take:silent:".length()));
+                                if (duration < 1) throw new IOException("Invalid segment duration");
+                                reader.tick = Math.addExact(reader.tick, duration);
+                                continue;
+                            }
+                            try (var in = new DataInputStream(new BufferedInputStream(zip.getInputStream(entry), 65536))) {
+                                reader.segment(in);
+                            }
+                        }
+                    } finally {
+                        for (var speaker : reader.speakers.values()) speaker.finish();
+                    }
+                    Files.move(work, target, StandardCopyOption.ATOMIC_MOVE);
+                } finally {
+                    if (Files.exists(work)) {
+                        try (var files = Files.list(work)) {
+                            for (var file : files.toList()) Files.deleteIfExists(file);
+                        }
+                        Files.deleteIfExists(work);
+                    }
+                }
+            }
+            var clips = new ArrayList<Clip>();
+            try (var files = Files.list(target)) {
+                for (Path file : files.toList()) {
+                    String name = file.getFileName().toString();
+                    if (!name.endsWith(".wav") || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                    clips.add(new Clip(UUID.fromString(name.substring(0,36)),
+                            Integer.parseInt(name.substring(37, name.length()-4)), file.toAbsolutePath()));
+                }
+            }
+            clips.sort(Comparator.comparingInt(Clip::tick).thenComparing(Clip::speaker));
+            return clips;
+        }
+    }
+
+    private void segment(DataInputStream in) throws IOException {
+        if (in.readInt() != 0xD780E884) throw new IOException("Invalid Flashback segment");
+        int actions = varInt(in), sound = -1, next = -1;
+        if (actions > 127) throw new IOException("Too many actions");
+        for (int i = 0; i < actions; i++) {
+            int size = varInt(in);
+            if (size > 512) throw new IOException("Invalid action name");
+            String name = new String(in.readNBytes(size), java.nio.charset.StandardCharsets.UTF_8);
+            if (name.equals("flashback:action/simple_voice_chat_sound_optional")) sound = i;
+            if (name.equals("flashback:action/next_tick")) next = i;
+        }
+        int snapshot = in.readInt();
+        if (snapshot < 0 || next < 0) throw new IOException("Invalid snapshot");
+        in.skipNBytes(snapshot);
+        for (int type; (type = in.read()) >= 0;) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            int size = in.readInt();
+            if (size < 0 || type >= actions) throw new IOException("Invalid replay action");
+            if (type == next) tick = Math.incrementExact(tick);
+            if (type != sound) {
+                in.skipNBytes(size);
+                continue;
+            }
+            UUID id = new UUID(in.readLong(), in.readLong());
+            int samples = varInt(in);
+            int tail = size - 16 - (samples < 128 ? 1 : 2) - samples * 2;
+            if (samples > MAX_SAMPLES || tail < 1 || tail > 29) throw new IOException("Invalid voice frame");
+            in.readFully(pcm, 0, samples * 2);
+            in.skipNBytes(tail);
+            if (samples == 0) continue;
+            for (int i = 0; i < samples * 2; i += 2) {
+                byte high = pcm[i];
+                pcm[i] = pcm[i+1];
+                pcm[i+1] = high;
+            }
+            if (speakers.size() >= 64 && !speakers.containsKey(id)) throw new IOException("Too many speakers");
+            speakers.computeIfAbsent(id, Speaker::new).append(samples);
+        }
+    }
+
+    private static int varInt(DataInputStream in) throws IOException {
+        int result = 0;
+        for (int shift = 0; shift < 28; shift += 7) {
+            int b = in.readUnsignedByte();
+            result |= (b & 127) << shift;
+            if (b < 128) return result;
+        }
+        throw new IOException("Invalid VarInt");
+    }
+
+    private final class Speaker {
+        final UUID id;
+        RandomAccessFile file;
+        int start;
+        long end;
+
+        Speaker(UUID id) { this.id = id; }
+
+        void append(int samples) throws IOException {
+            long now = (long) tick * PER_TICK;
+            // Keep consecutive packets together across tick jitter. Split long pauses and
+            // sustained speech so Flashback never needs a single hours-long audio buffer.
+            if (file != null && (now - end > RATE / 2 || (tick - start >= 600 && now >= end))) finish();
+            if (file == null) {
+                start = tick;
+                file = new RandomAccessFile(directory.resolve(id + "_" + start + ".wav").toFile(), "rw");
+                file.seek(44);
+                end = now;
+            }
+            if (now - end > PER_TICK) {
+                file.write(SILENCE, 0, (int)(now - end) * 2);
+                end = now;
+            }
+            file.write(pcm, 0, samples * 2);
+            end += samples;
+        }
+
+        void finish() throws IOException {
+            if (file == null) return;
+            try (var out = file) {
+                int bytes = Math.toIntExact(out.length() - 44);
+                var header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+                header.putInt(0x46464952).putInt(36 + bytes).putInt(0x45564157).putInt(0x20746d66);
+                header.putInt(16).putShort((short)1).putShort((short)1).putInt(RATE).putInt(RATE*2);
+                header.putShort((short)2).putShort((short)16).putInt(0x61746164).putInt(bytes);
+                out.seek(0);
+                out.write(header.array());
+            } finally { file = null; }
+        }
+    }
+}

@@ -20,6 +20,28 @@ class SegmentsTest {
                 new ConcurrentLinkedQueue<>());
     }
 
+    @Test void resumedTerrainPrecedesFirstTickButNewChunksStayInOrder() throws Exception {
+        try (var pack = new ChunkPack(root); var session = open(pack, "resume")) {
+            session.begin();
+            session.action(Archive.TICK, 0, EMPTY);
+            session.action(Segments.INITIAL, 1, new byte[]{42});
+            session.action(Archive.CHUNK, 1, new byte[]{42});
+            session.action(Archive.CHUNK, 2, new byte[]{43});
+            session.action(Archive.TICK, 0, EMPTY);
+            session.publish(false);
+        }
+        Path dest = root.resolve("resume.zip");
+        assertEquals(2, new Export().write(root.resolve("resume"), dest));
+        try (var zip = new ZipFile(dest.toFile())) {
+            var in = new DataInputStream(zip.getInputStream(zip.getEntry("c0.flashback")));
+            in.readInt();
+            for (int i = in.readUnsignedByte(); i > 0; i--) in.skipNBytes(in.readUnsignedByte());
+            assertEquals(18, in.readInt());
+            in.skipNBytes(12);
+            assertArrayEquals(new byte[]{6,0,0,0,1,0, 4,0,0,0,0, 6,0,0,0,1,1, 4,0,0,0,0}, in.readAllBytes());
+        }
+    }
+
     @Test void sharedAppendAndCorruption() throws Exception {
         byte[] raw = new byte[32768];
         new Random(4321).nextBytes(raw);

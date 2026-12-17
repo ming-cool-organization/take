@@ -15,6 +15,7 @@ public final class Export {
     private final byte[] buffer = new byte[65536];
     private final byte[] header;
     private int page, count, pageBytes;
+    private boolean hasVoice;
 
     Export() throws IOException {
         var bytes = new ByteArrayOutputStream();
@@ -49,19 +50,14 @@ public final class Export {
         int size = in.readInt();
         if (type < 0 || type > Archive.CHUNK || size < 0 || size > 64 << 20 ||
                 (type == Archive.TICK && size != 0)) throw new IOException("Invalid replay action");
-        out.writeByte(type);
+        if (type == Archive.SOUND) hasVoice = true;
         if (type == Archive.CHUNK) {
             if (size != ChunkPack.REF_SIZE) throw new IOException("Invalid reference");
             byte[] ref = new byte[size];
             in.readFully(ref);
-            int id = index(ref);
-            out.writeInt(Math.max(1, (38 - Integer.numberOfLeadingZeros(id)) / 7));
-            while (id >= 128) {
-                out.writeByte(id | 128);
-                id >>>= 7;
-            }
-            out.writeByte(id);
+            writeChunk(out, ref);
         } else {
+            out.writeByte(type);
             out.writeInt(size);
             for (int left = size; left > 0;) {
                 int n = Math.min(left, buffer.length);
@@ -73,32 +69,81 @@ public final class Export {
         return 5 + size;
     }
 
+    private void writeChunk(DataOutputStream out, byte[] ref) throws IOException {
+        int id = index(ref);
+        out.writeByte(Archive.CHUNK);
+        out.writeInt(Math.max(1, (38 - Integer.numberOfLeadingZeros(id)) / 7));
+        while (id >= 128) {
+            out.writeByte(id | 128);
+            id >>>= 7;
+        }
+        out.writeByte(id);
+    }
+
     private int segment(Path source, DataOutputStream out) throws IOException {
-        try (var in = new ZipInputStream(new BufferedInputStream(Files.newInputStream(source), 65536))) {
-            ZipEntry first = in.getNextEntry();
-            if (first == null || !first.getName().equals("c0.flashback")) throw new IOException("Bad segment");
-            var data = new DataInputStream(new BufferedInputStream(in, 65536));
+        try (var zip = new ZipFile(source.toFile())) {
+            ZipEntry first = zip.getEntry("c0.flashback");
+            if (first == null) throw new IOException("Bad segment");
+            CRC32 crc = new CRC32();
+            var checked = new CheckedInputStream(zip.getInputStream(first), crc);
+            var data = new DataInputStream(new BufferedInputStream(checked, 65536));
             if (!Arrays.equals(header, data.readNBytes(header.length))) throw new IOException("Unknown segment version");
             out.write(header);
             int left = data.readInt();
             if (left <= 0 || left > 128 << 20) throw new IOException("Invalid snapshot");
+            int position = header.length + 4 + left;
             var snapshot = new ByteArrayOutputStream();
             var state = new DataOutputStream(snapshot);
             while (left > 0) left -= action(data.readUnsignedByte(), data, state);
             if (left != 0) throw new IOException("Misaligned snapshot");
+            var terrain = initialTerrain(zip, state);
             out.writeInt(snapshot.size());
             snapshot.writeTo(out);
             int ticks = 0;
             for (int type; (type = data.read()) != -1;) {
-                action(type, data, out);
+                if (!terrain.isEmpty() && terrain.getFirst().offset == position) {
+                    var expected = terrain.removeFirst();
+                    if (type != Archive.CHUNK || data.readInt() != ChunkPack.REF_SIZE ||
+                            !Arrays.equals(expected.ref, data.readNBytes(ChunkPack.REF_SIZE)))
+                        throw new IOException("Initial terrain does not match the segment");
+                    position += 5 + ChunkPack.REF_SIZE;
+                } else {
+                    position += action(type, data, out);
+                }
                 if (type == Archive.TICK) ticks++;
             }
+            if (!terrain.isEmpty()) throw new IOException("Missing initial terrain");
+            if (crc.getValue() != first.getCrc()) throw new IOException("Segment checksum mismatch");
             if (ticks == 0) throw new IOException("No ticks");
             return ticks;
         }
     }
 
-    int write(Path session, Path output) throws IOException {
+    private record Initial(int offset, byte[] ref) {}
+
+    private ArrayDeque<Initial> initialTerrain(ZipFile zip, DataOutputStream snapshot) throws IOException {
+        var entries = new ArrayDeque<Initial>();
+        var index = zip.getEntry(Archive.INITIAL_TERRAIN);
+        if (index == null) return entries;
+        int stride = Integer.BYTES + ChunkPack.REF_SIZE;
+        if (index.getSize() < 0 || index.getSize() > 65536L * stride || index.getSize() % stride != 0)
+            throw new IOException("Invalid initial terrain index");
+        try (var in = new DataInputStream(new BufferedInputStream(zip.getInputStream(index)))) {
+            for (long remaining = index.getSize(); remaining > 0; remaining -= stride) {
+                int offset = in.readInt();
+                byte[] ref = new byte[ChunkPack.REF_SIZE];
+                in.readFully(ref);
+                entries.add(new Initial(offset, ref));
+                writeChunk(snapshot, ref);
+            }
+        }
+        return entries;
+    }
+
+    synchronized int write(Path session, Path output) throws IOException {
+        // Offsets are local to a run. Never reuse a previous export's chunk IDs.
+        chunks.clear();
+        page = count = pageBytes = 0;
         long start = Costs.start();
         Properties index = Timeline.load(session);
         if (Files.exists(output)) throw new FileAlreadyExistsException(output.toString());
@@ -122,8 +167,11 @@ public final class Export {
                         throw new IOException("Missing or duplicate segment " + i);
                     partial |= name.contains(".partial.") || name.contains(".recovered.");
                     String entry = "c" + i + ".flashback";
-                    zip.putNextEntry(new ZipEntry(entry));
+                    var segmentEntry = new ZipEntry(entry);
+                    zip.putNextEntry(segmentEntry);
+                    hasVoice = false;
                     int ticks = segment(source, out);
+                    if (!hasVoice) segmentEntry.setComment("take:silent:" + ticks);
                     out.flush();
                     zip.closeEntry();
                     total = Math.addExact(total, ticks);

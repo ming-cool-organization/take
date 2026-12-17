@@ -7,7 +7,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Owned by one writer. Chunk bases are disk references, not copies of loaded terrain. */
 final class Segments implements AutoCloseable {
-    static final int FORGET = 7, CHANGE = 8, RESET = 9, REFRESH = 10, ROTATE = 11;
+    static final int FORGET = 7, CHANGE = 8, RESET = 9, REFRESH = 10, ROTATE = 11, INITIAL = 12;
+    private boolean originalDimension = true;
     record Seed(byte[] login, byte[] local, List<Archive.Item> entities) {
         int weight() {
             int n = login.length + local.length;
@@ -18,6 +19,7 @@ final class Segments implements AutoCloseable {
     private static final class Terrain {
         byte[] base;
         boolean raw;
+        boolean refreshed;
         final List<byte[]> changes = new ArrayList<>();
         int bytes;
         boolean queued;
@@ -102,6 +104,7 @@ final class Segments implements AutoCloseable {
         if (!folding && current == null && startup == null) begin();
         switch (type) {
             case RESET -> {
+                originalDimension = false;
                 visible.clear();
                 refresh.clear();
                 changeBytes = 0;
@@ -115,10 +118,14 @@ final class Segments implements AutoCloseable {
                     if (old.raw) rawBytes -= old.base.length;
                 }
             }
-            case Archive.CHUNK, REFRESH -> {
+            case Archive.CHUNK, REFRESH, INITIAL -> {
                 if (type == REFRESH && !visible.containsKey(key)) return;
                 byte[] ref = folding ? bytes : pack.putImmutable(bytes);
+                Terrain previous = visible.get(key);
+                if (previous != null && !previous.refreshed && previous.raw == folding && previous.changes.isEmpty()
+                        && Arrays.equals(previous.base, ref)) return;
                 Terrain next = new Terrain(ref);
+                next.refreshed = type == REFRESH;
                 next.raw = folding;
                 if (folding) rawBytes += bytes.length;
                 Terrain old = visible.put(key, next);
@@ -126,7 +133,9 @@ final class Segments implements AutoCloseable {
                     changeBytes -= old.bytes;
                     if (old.raw) rawBytes -= old.base.length;
                 }
-                if (type == Archive.CHUNK) emit(type, ref);
+                if (type == INITIAL && originalDimension && sequence == 1 && startup == null && !folding && pack != null)
+                    current.initialChunk(ref);
+                else if (type != REFRESH) emit(Archive.CHUNK, ref);
             }
             case CHANGE -> {
                 Terrain terrain = visible.get(key);

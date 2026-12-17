@@ -75,8 +75,22 @@ final class Snapshot {
         var chunk = manager.getWorldChunk(ChunkPos.getPackedX(key), ChunkPos.getPackedZ(key));
         if (chunk != null) {
             var packet = new ChunkDataS2CPacket(chunk, manager.getLightingProvider(), null, null);
-            rec.terrain(type, key, encode(player, packet));
+            byte[] data = encode(player, packet);
+            rec.completeRefresh(type, key, data, player.getWorld().getRegistryKey());
         }
+    }
+
+    // Flashback's LOCAL action creates the entity but carries no equipment or tracked data.
+    static void appearance(ServerPlayerEntity player, Consumer<Packet<ClientPlayPacketListener>> send) {
+        var tracker = new EntityTrackerEntry(player.getServerWorld(), player, 1, true, ignored -> {});
+        tracker.sendPackets(player, packet -> {
+            if (packet instanceof EntityTrackerUpdateS2CPacket || packet instanceof EntityEquipmentUpdateS2CPacket
+                    || packet instanceof EntityAttributesS2CPacket) send.accept(packet);
+        });
+    }
+
+    static void refreshPlayer(ServerPlayerEntity player, Recording recording) {
+        appearance(player, packet -> recording.packet(encode(player, packet), false));
     }
 
     static Segments.Seed seed(ServerPlayerEntity player, Recording rec) {
@@ -104,6 +118,7 @@ final class Snapshot {
             if (entity instanceof ServerPlayerEntity other) profiles.add(other);
         }
         send.accept(PlayerListS2CPacket.entryFromPlayer(profiles));
+        appearance(player, send);
         send.accept(new WorldTimeUpdateS2CPacket(world.getTime(), world.getTimeOfDay(),
                 rules.getBoolean(GameRules.DO_DAYLIGHT_CYCLE)));
         send.accept(new WorldBorderInitializeS2CPacket(world.getWorldBorder()));

@@ -18,8 +18,8 @@ record Policy(boolean integrated, boolean all, Set<UUID> selected, Set<UUID> voi
                     integrated=true
                     players=
                     voice=
-                    voiceAll=false
-                    groups=false
+                    voiceAll=true
+                    groups=true
                     all=false
                     mode=ALWAYS
                     previous=60
@@ -57,7 +57,16 @@ record Policy(boolean integrated, boolean all, Set<UUID> selected, Set<UUID> voi
 
     static Properties read(Path path) throws IOException {
         var p = (Properties) DEFAULTS.clone();
-        if (Files.exists(path)) try (var reader = Files.newBufferedReader(path)) { p.load(reader); }
+        if (Files.exists(path)) try (var reader = Files.newBufferedReader(path)) {
+            var saved = new Properties();
+            saved.load(reader);
+            // An older nonempty allowlist must not silently expand to everyone.
+            if (!saved.getProperty("voice", "").isBlank()) {
+                saved.putIfAbsent("voiceAll", "false");
+                saved.putIfAbsent("groups", "false");
+            }
+            p.putAll(saved);
+        }
         return p;
     }
 

@@ -13,6 +13,8 @@ final class Archive implements AutoCloseable {
     private static final String[] ACTIONS = {"configuration_packet", "game_packet",
             "create_local_player", "move_entities", "next_tick", "simple_voice_chat_sound_optional"};
     static final int CHUNK = 6;
+    static final String INITIAL_TERRAIN = "take/initial-terrain";
+    private final ByteArrayOutputStream initial = new ByteArrayOutputStream();
     record Item(int type, byte[] data) {}
     private final ChunkPack pack;
     private final UUID id;
@@ -106,6 +108,13 @@ final class Archive implements AutoCloseable {
     int size() { return out.size(); }
     int ticks() { return ticks; }
 
+    // Keep the normal action too so a checkpoint can be recovered without the final index.
+    void initialChunk(byte[] ref) throws IOException {
+        new DataOutputStream(initial).writeInt(out.size());
+        initial.write(ref);
+        action(CHUNK, ref);
+    }
+
     void action(int type, byte[] bytes) throws IOException {
         out.writeByte(type);
         out.writeInt(bytes.length);
@@ -120,6 +129,11 @@ final class Archive implements AutoCloseable {
         if (ticks == 0) throw new IOException("No complete tick");
         out.flush();
         if (pack != null) pack.sync();
+        if (initial.size() > 0) {
+            zip.closeEntry();
+            zip.putNextEntry(new ZipEntry(INITIAL_TERRAIN));
+            initial.writeTo(zip);
+        }
         finish(zip, file, id, ticks, partial);
         close();
         String name = pack == null ? temporary.getFileName().toString().replace(".part", partial ? ".partial.zip" : ".zip")
