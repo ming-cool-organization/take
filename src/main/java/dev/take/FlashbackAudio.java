@@ -16,8 +16,12 @@ public final class FlashbackAudio {
 
     private static final Path VOICES = Take.EXPORTS.getParent().resolve("take-voices").toAbsolutePath().normalize();
 
+    public static boolean isVoice(Path path) {
+        return path.toAbsolutePath().normalize().startsWith(VOICES);
+    }
+
     public static Object voiceBuffer(Path path) {
-        if (!path.toAbsolutePath().normalize().startsWith(VOICES)) return null;
+        if (!isVoice(path)) return null;
         try {
             var pcm = VoiceTracks.stereo(path);
             if (pcm == null) return null;
