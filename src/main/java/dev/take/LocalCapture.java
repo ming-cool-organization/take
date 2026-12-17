@@ -43,7 +43,7 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
         }
         if (packet instanceof MovementAccess ||
                 packet instanceof UnloadChunkS2CPacket) {
-            Take.encoded(channel, packet, null);
+            Take.captured(channel, packet, null);
             return;
         }
         if (!Take.allowed(packet)) return;
@@ -52,7 +52,7 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
             long start = Costs.start();
             state.codec().encode(bytes, (Packet<? super ClientPlayPacketListener>) packet);
             Costs.SERIALIZE.end(start, bytes.readableBytes());
-            Take.encoded(channel, packet, bytes);
+            Take.captured(channel, packet, bytes);
         } finally { bytes.release(); }
     }
 }

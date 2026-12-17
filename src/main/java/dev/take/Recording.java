@@ -152,7 +152,9 @@ final class Recording {
     String fault() { return fault; }
 
     synchronized void packet(byte[] data, boolean first) {
-        boolean joining = first && !login;
+        // A second login resets Flashback's world after CREATE_LOCAL_PLAYER.
+        if (first && login) return;
+        boolean joining = first;
         if (joining) login = true;
         if (login) offer(new Frame(Archive.GAME, data));
         if (joining && timeline != null && !resuming)

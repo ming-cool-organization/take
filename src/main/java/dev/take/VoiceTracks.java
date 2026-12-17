@@ -80,6 +80,32 @@ final class VoiceTracks {
         }
     }
 
+    // Flashback places editor sounds at world zero. OpenAL spatializes mono buffers
+    // there. Feed both ears the original PCM, including for cached 1.2.0 edits.
+    static ByteBuffer stereo(Path path) throws IOException {
+        long size = Files.size(path);
+        if (size <= 44 || size > 16 << 20 || (size & 1) != 0) return null;
+        try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+            var header = ByteBuffer.wrap(in.readNBytes(44)).order(ByteOrder.LITTLE_ENDIAN);
+            if (header.remaining() != 44 || header.getInt() != 0x46464952 || header.getInt() != size - 8
+                    || header.getInt() != 0x45564157 || header.getInt() != 0x20746d66 || header.getInt() != 16
+                    || header.getShort() != 1 || header.getShort() != 1 || header.getInt() != RATE
+                    || header.getInt() != RATE * 2 || header.getShort() != 2 || header.getShort() != 16
+                    || header.getInt() != 0x61746164 || header.getInt() != size - 44) return null;
+            var result = ByteBuffer.allocateDirect((int)(size - 44) * 2).order(ByteOrder.LITTLE_ENDIAN);
+            byte[] block = new byte[8192];
+            for (int left = (int)size - 44; left > 0;) {
+                int count = Math.min(left, block.length);
+                in.readFully(block, 0, count);
+                for (int i = 0; i < count; i += 2) {
+                    result.put(block[i]).put(block[i+1]).put(block[i]).put(block[i+1]);
+                }
+                left -= count;
+            }
+            return result.flip();
+        }
+    }
+
     private void segment(DataInputStream in) throws IOException {
         if (in.readInt() != 0xD780E884) throw new IOException("Invalid Flashback segment");
         int actions = varInt(in), sound = -1, next = -1;

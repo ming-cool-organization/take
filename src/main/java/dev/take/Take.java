@@ -410,6 +410,11 @@ public final class Take implements ModInitializer {
     }
 
     public static void encoded(Channel channel, Packet<?> packet, ByteBuf bytes) {
+        // Some modpacks also run the vanilla encoder on the integrated host channel.
+        if (channel.pipeline().get(LocalCapture.class) == null) captured(channel, packet, bytes);
+    }
+
+    static void captured(Channel channel, Packet<?> packet, ByteBuf bytes) {
         long start = Costs.start();
         try { capture(channel, packet, bytes); }
         finally { Costs.PACKET.end(start, bytes == null ? 0 : bytes.readableBytes()); }

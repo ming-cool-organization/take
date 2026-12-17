@@ -108,6 +108,10 @@ class VoiceTest {
                 assertEquals(1, clips.size());
                 assertEquals(speaker, clips.getFirst().speaker());
                 assertEquals(0, clips.getFirst().tick());
+                var stereo = VoiceTracks.stereo(clips.getFirst().path());
+                assertTrue(stereo.isDirect());
+                assertEquals(8, stereo.remaining());
+                for (short sample : new short[]{123, 123, -321, -321}) assertEquals(sample, stereo.getShort());
                 try (var stream = javax.sound.sampled.AudioSystem.getAudioInputStream(clips.getFirst().path().toFile())) {
                     assertEquals(48000f, stream.getFormat().getSampleRate());
                     assertArrayEquals(new byte[]{123, 0, (byte)0xbf, (byte)0xfe}, stream.readAllBytes());

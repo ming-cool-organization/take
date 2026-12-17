@@ -14,6 +14,22 @@ public final class FlashbackAudio {
 
     public static boolean replacesVoice() { return imported; }
 
+    private static final Path VOICES = Take.EXPORTS.getParent().resolve("take-voices").toAbsolutePath().normalize();
+
+    public static Object voiceBuffer(Path path) {
+        if (!path.toAbsolutePath().normalize().startsWith(VOICES)) return null;
+        try {
+            var pcm = VoiceTracks.stereo(path);
+            if (pcm == null) return null;
+            return Class.forName("com.moulberry.flashback.sound.FFmpegAudioReader$RawAudioData")
+                    .getConstructor(java.nio.ByteBuffer.class, javax.sound.sampled.AudioFormat.class)
+                    .newInstance(pcm, new javax.sound.sampled.AudioFormat(48000, 16, 2, true, false));
+        } catch (java.io.IOException | ReflectiveOperationException | LinkageError ex) {
+            Take.LOG.warn("Falling back to Flashback audio reader for {}", path, ex);
+            return null;
+        }
+    }
+
     static void reset() {
         if (active == null) return;
         if (worker != null) worker.interrupt();
@@ -34,7 +50,7 @@ public final class FlashbackAudio {
                 field.setAccessible(true);
                 var fs = (FileSystem) field.get(replay);
                 Path source = Path.of(fs.toString());
-                var clips = VoiceTracks.read(source, id, Take.EXPORTS.getParent().resolve("take-voices"));
+                var clips = VoiceTracks.read(source, id, VOICES);
                 client.execute(() -> {
                     if (active != replay || client.world == null) return;
                     worker = null;

@@ -20,12 +20,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class EncoderTest {
     @Test void realPlayCodecAndFiltering(@TempDir Path root) throws Exception {
+        verifyCapture(root, false);
+    }
+
+    @Test void hostWithNetworkEncoderCapturesOnlyOnce(@TempDir Path root) throws Exception {
+        verifyCapture(root, true);
+    }
+
+    private void verifyCapture(Path root, boolean host) throws Exception {
         SharedConstants.createGameVersion();
         Bootstrap.initialize();
         var state = PlayStateFactories.S2C.bind(RegistryByteBuf.makeFactory(DynamicRegistryManager.EMPTY));
         var channel = new EmbeddedChannel(new EncoderHandler<>(state));
+        if (host) channel.pipeline().addLast(new LocalCapture(DynamicRegistryManager.EMPTY));
         Recording rec = new Recording(UUID.randomUUID(), List.of(), new byte[]{1});
         rec.packet(new byte[]{0}, true);
+        rec.packet(new byte[]{0}, true); // duplicate login must not follow the local spawn
         channel.attr(Take.KEY).set(rec);
         try {
             channel.writeOutbound(new GameMessageS2CPacket(Text.literal("do not record"), false));
