@@ -2,7 +2,7 @@ plugins {
     id 'fabric-loom' version '1.9.2'
 }
 group = 'dev.take'
-version = '1.1.0'
+version = '1.1.1'
 base { archivesName = 'take-1.21.1' }
 
 repositories {

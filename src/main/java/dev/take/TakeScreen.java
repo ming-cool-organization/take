@@ -13,17 +13,17 @@ import net.minecraft.text.Text;
 
 public final class TakeScreen extends Screen {
     private enum Page {
-        HOME("Visão geral", "Estado do Take e ações rápidas"),
-        RECORD("Gravação", "Quem gravar e quando iniciar"),
-        VOICE("Voz", "Áudio de proximidade e grupos"),
-        EVENTS("Eventos", "Gatilhos e duração dos clipes"),
-        REGION("Regiões", "Área de interesse no mundo"),
-        STORAGE("Armazenamento", "Compressão e retenção"),
-        LIBRARY("Replays", "Encontre e abra gravações"),
-        HEALTH("Diagnóstico", "Métricas e relatórios"),
-        RECOVERY("Recuperação", "Verificação de gravações");
-        final String title, subtitle;
-        Page(String title, String subtitle) { this.title = title; this.subtitle = subtitle; }
+        HOME("Visão geral"),
+        RECORD("Gravação"),
+        VOICE("Voz"),
+        EVENTS("Eventos"),
+        REGION("Regiões"),
+        STORAGE("Armazenamento"),
+        LIBRARY("Replays"),
+        HEALTH("Diagnóstico"),
+        RECOVERY("Recuperação");
+        final String title;
+        Page(String title) { this.title = title; }
     }
     private record Label(int x, int y, String text, int color, int width) {}
     private record Band(int y, int height, int controlWidth, String help) {}
@@ -35,7 +35,7 @@ public final class TakeScreen extends Screen {
     private final EnumSet<Page> pages;
     private Page page;
     private TakeButton apply;
-    private int left, top, panelW, panelH, side, x, y, w, bottom, rowY, scroll, maxScroll, listPage;
+    private int x, w, contentTop, bottom, rowY, scroll, maxScroll, listPage;
     private String message = "", query = "";
     private List<Catalog.Entry> entries = List.of();
     private boolean loading, loaded, verify, sync = true, checking, confirming;
@@ -102,14 +102,13 @@ public final class TakeScreen extends Screen {
     }
 
     private void label(int x, int y, String text, int color, int width) {
-        if (y >= top + 52 && y + 9 <= bottom) labels.add(new Label(x, y, text, color, width));
+        if (y >= contentTop && y + 9 <= bottom) labels.add(new Label(x, y, text, color, width));
     }
 
     private void settingLabels(int at, String title, String help, int controlWidth, int height) {
         bands.add(new Band(at, height, controlWidth, help));
         int available = w - controlWidth - 12;
-        label(x+4, at+3, title, 0xffe5edf1, available);
-        label(x+4, at+16, help, 0xffa9bac4, available);
+        label(x+4, at+(height-8)/2, title, 0xffffffff, available);
     }
 
     // Rows are rebuilt on scroll. Their values remain in the draft.
@@ -119,41 +118,48 @@ public final class TakeScreen extends Screen {
         return at;
     }
 
-    private boolean visible(int at, int height) { return at >= top+52 && at+height <= bottom; }
+    private boolean visible(int at, int height) { return at >= contentTop && at+height <= bottom; }
     private void heading(String title, String description) {
-        int at = row(34);
-        label(x, at+2, title, 0xff83dcd5);
-        label(x, at+15, description, 0xffa9bac4);
+        int at = row(27);
+        if (!visible(at, 25)) return;
+        bands.add(new Band(at, 25, 0, ""));
+        label(x+4, at+2, title, 0xffffffff);
+        label(x+4, at+14, description, 0xffcccccc);
     }
 
     private void toggle(String label, String help, String key) {
-        int at = row(37);
-        if (!visible(at, 34)) return;
+        int at = row(23);
+        if (!visible(at, 21)) return;
         boolean on = Boolean.parseBoolean(settings.getProperty(key));
-        settingLabels(at, label, help, 66, 34);
-        var b = button(x+w-66, at+3, 66, 24, on ? "Ligado" : "Desligado", () -> {
+        checkbox(at, label, help, on, () -> {
             settings.setProperty(key, Boolean.toString(!on)); clearAndInit();
         });
-        b.selected = on;
+    }
+
+    private void checkbox(int at, String title, String help, boolean checked, Runnable action) {
+        settingLabels(at, title, help, 26, 21);
+        var control = button(x+w-26, at, 26, 21, title + (checked ? " — ligado" : " — desligado"), action);
+        control.checked = checked;
+        control.setTooltip(Tooltip.of(Text.literal(help)));
     }
 
     private void choice(String title, String help, String key, String[] values, String[] names) {
-        int at = row(39);
-        if (!visible(at, 36)) return;
+        int at = row(23);
+        if (!visible(at, 21)) return;
         int index = Arrays.asList(values).indexOf(settings.getProperty(key));
         int bw = Math.min(100, w/3);
-        settingLabels(at, title, help, bw, 36);
-        button(x+w-bw, at+3, bw, 26, names[Math.max(0,index)], () -> {
+        settingLabels(at, title, help, bw, 21);
+        button(x+w-bw, at, bw, 21, names[Math.max(0,index)], () -> {
             settings.setProperty(key, values[(index+1)%values.length]); clearAndInit();
-        }).selected = true;
+        }).setTooltip(Tooltip.of(Text.literal(help)));
     }
 
     private void field(String title, String help, String key) {
-        int at = row(39);
-        if (!visible(at, 36)) return;
+        int at = row(23);
+        if (!visible(at, 21)) return;
         int bw = Math.min(150, w/3);
-        settingLabels(at, title, help, bw, 36);
-        var input = addDrawableChild(new TextFieldWidget(textRenderer, x+w-bw, at+4, bw, 22, Text.literal(title)));
+        settingLabels(at, title, help, bw, 21);
+        var input = addDrawableChild(new TextFieldWidget(textRenderer, x+w-bw, at+1, bw, 19, Text.literal(title)));
         input.setMaxLength(key.equals("players") || key.equals("voice") ? 8192 : 128);
         input.setText(settings.getProperty(key, ""));
         input.setChangedListener(value -> {
@@ -164,21 +170,20 @@ public final class TakeScreen extends Screen {
     }
 
     private void event(String key, String title, String help) {
-        int at = row(36);
-        if (!visible(at, 34)) return;
+        int at = row(23);
+        if (!visible(at, 21)) return;
         var enabled = Policy.list(settings.getProperty("triggers"));
         boolean on = enabled.contains(key);
-        settingLabels(at, title, help, 66, 34);
-        button(x+w-66, at+3, 66, 24, on ? "Ligado" : "Desligado", () -> {
+        checkbox(at, title, help, on, () -> {
             if (on) enabled.remove(key); else enabled.add(key);
             settings.setProperty("triggers", String.join(",", enabled));
             clearAndInit();
-        }).selected = on;
+        });
     }
 
     private void action(String title, Runnable run) {
-        int at = row(28);
-        if (visible(at, 26)) button(x, at, w, 25, title, run);
+        int at = row(23);
+        if (visible(at, 21)) button(x, at, w, 21, title, run);
     }
 
     private void content() {
@@ -301,8 +306,9 @@ public final class TakeScreen extends Screen {
             var entry = list.get(listPage*6+i);
             int pos = row(38);
             if (!visible(pos, 35)) continue;
-            label(x+5,pos+3,entry.name(),0xffe5edf1);
-            label(x+5,pos+16,entry.date()+" • "+entry.ticks()/20+" s"+(entry.partial()?" • parcial":""),0xffa9bac4);
+            bands.add(new Band(pos, 35, 68, ""));
+            label(x+5,pos+3,entry.name(),0xffffffff,w-78);
+            label(x+5,pos+16,entry.date()+" • "+entry.ticks()/20+" s"+(entry.partial()?" • parcial":""),0xffcccccc,w-78);
             button(x+w-68,pos+4,68,25,verify?"Verificar":"Abrir", () -> select(entry));
         }
         if (list.isEmpty() && !loading) heading("Nenhum replay encontrado", "Altere a busca ou grave uma sessão.");
@@ -331,98 +337,87 @@ public final class TakeScreen extends Screen {
         labels.clear();
         bands.clear();
         apply = null;
-        panelW = Math.min(width-12, 720);
-        panelH = Math.min(height-12, 420);
-        left = (width-panelW)/2;
-        top = (height-panelH)/2;
-        side = Math.min(126, Math.max(82,panelW/5));
-        x = left+side+16;
-        w = panelW-side-28;
-        bottom = top+panelH-40;
-        int navY = top+49;
-        int navHeight = Math.min(26, Math.max(15,(panelH-90)/pages.size()));
+        x = 8;
+        w = Math.min(width-20, 420);
+        bottom = height-50;
+        int tabX = x;
+        int tabY = 8;
         for (Page p : pages) {
-            var b = button(left+6,navY,side-10,navHeight-2,p.title, () -> navigate(p));
+            int tabWidth = textRenderer.getWidth(p.title)+14;
+            if (tabX+tabWidth > x+w && tabX != x) {
+                tabX = x;
+                tabY += 20;
+            }
+            var b = button(tabX,tabY,tabWidth,18,p.title, () -> navigate(p));
             b.selected = page == p;
             b.active = !confirming;
-            navY += navHeight;
+            tabX += tabWidth+2;
         }
+        contentTop = tabY+24;
         if (confirming) {
-            button(x,top+75,w,26,"Descartar alterações e sair", () -> client.setScreen(parent));
-            button(x,top+106,w,26,"Continuar editando", () -> { confirming=false; clearAndInit(); });
+            button(x,contentTop,w,21,"Descartar alterações e sair", () -> client.setScreen(parent));
+            button(x,contentTop+23,w,21,"Continuar editando", () -> { confirming=false; clearAndInit(); });
         } else {
-            rowY = top+57;
+            rowY = contentTop;
             scroll = Math.max(0,scroll);
             content();
             maxScroll = Math.max(0,rowY-bottom);
             if (scroll > maxScroll) { scroll=maxScroll; clearAndInit(); return; }
         }
-        button(left+6,top+panelH-31,side-10,23,confirming?"Cancelar":"Voltar", () -> {
+        button(width-80,height-28,72,20,confirming?"Cancelar":"Voltar", () -> {
             if (confirming) { confirming=false; clearAndInit(); } else close();
         });
         if (admin != null && !confirming) {
-            button(left+panelW-222,top+panelH-31,94,23,"Padrões", () -> {
+            button(width-228,height-28,72,20,"Padrões", () -> {
                 settings.putAll(Policy.DEFAULTS); message="Padrões preparados. Aplique para salvar."; clearAndInit();
             });
-            var b = button(left+panelW-120,top+panelH-31,108,23,"Aplicar",this::save);
-            apply = b; b.primary = true; b.active = dirty();
+            apply = button(width-154,height-28,72,20,"Aplicar",this::save);
+            apply.active = dirty();
         }
     }
 
     @Override public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
-        if (!confirming && mx >= x && mx < x+w && my >= top+52 && my < bottom && maxScroll > 0) {
-            int next = Math.clamp(scroll-(int)Math.signum(vertical)*36,0,maxScroll);
+        if (!confirming && mx >= x && mx < x+w+6 && my >= contentTop && my < bottom && maxScroll > 0) {
+            int next = Math.clamp(scroll-(int)Math.signum(vertical)*23,0,maxScroll);
             if (next != scroll) { scroll=next; clearAndInit(); }
             return true;
         }
         return super.mouseScrolled(mx,my,horizontal,vertical);
     }
 
+    @Override public void renderBackground(DrawContext ctx, int mx, int my, float delta) {
+        // Screen.render calls this before drawing widgets. Its default blur also
+        // affects anything we drew before super.render, including our labels.
+    }
+
     @Override public void render(DrawContext ctx, int mx, int my, float delta) {
-        ctx.fill(0,0,width,height,0x990b141b);
-        ctx.fill(left,top,left+panelW,top+panelH,0xff14212a);
-        ctx.fill(left,top,left+panelW,top+2,0xffc79b55);
-        ctx.fill(left,top+39,left+side,top+panelH-36,0xff1a2731);
-        ctx.fill(left,top+38,left+panelW,top+39,0xff344650);
-        ctx.fill(left,top+panelH-37,left+panelW,top+panelH-36,0xff344650);
-        ctx.fill(left+7,top+7,left+side-7,top+32,0xff263640);
-        ctx.fill(left+7,top+7,left+9,top+32,0xffc79b55);
-        ctx.drawText(textRenderer,"TAKE",left+15,top+15,0xffe5bf79,false);
-        ctx.drawText(textRenderer,page.title,x,top+7,0xfff0f5f6,false);
-        String subtitle = message.isEmpty() ? page.subtitle : message;
-        ctx.drawText(textRenderer,textRenderer.trimToWidth(subtitle,w),x,top+21,
-                message.isEmpty()?0xffa9bac4:0xffffcf7c,false);
+        if (client.world == null) ctx.fill(0,0,width,height,0xff242424);
         for (Band b : bands) {
-            ctx.fill(x,b.y,x+w,b.y+b.height,0xff1c2a34);
-            ctx.fill(x,b.y+b.height-1,x+w,b.y+b.height,0xff30414b);
+            ctx.fill(x,b.y,x+w,b.y+b.height,0xb8000000);
         }
         for (Label l : labels)
-            if (l.width > 0) ctx.drawText(textRenderer,textRenderer.trimToWidth(l.text,l.width),l.x,l.y,l.color,false);
-        String status = !message.isEmpty() ? message : dirty() ? "Alterações pendentes" : maxScroll > 0 ? "Role para ver mais opções" : "";
-        int statusWidth = admin == null ? panelW-side-18 : panelW-side-240;
-        ctx.drawText(textRenderer,textRenderer.trimToWidth(status,Math.max(0,statusWidth)),
-                left+side+8,top+panelH-23,dirty()?0xffffcf7c:0xffa9bac4,false);
-        if (maxScroll > 0) {
-            int track = Math.max(1,bottom-top-54);
-            int pos = (int)((long)(track-16)*scroll/maxScroll);
-            ctx.fill(left+panelW-5,top+52+pos,left+panelW-3,top+68+pos,0xff64d9d0);
+            if (l.width > 0) ctx.drawTextWithShadow(textRenderer,textRenderer.trimToWidth(l.text,l.width),l.x,l.y,l.color);
+        String status = confirming ? "" : !message.isEmpty() ? message : dirty() ? "Alterações pendentes" : "";
+        if (!status.isEmpty()) {
+            String text = textRenderer.trimToWidth(status, width-24);
+            int statusY = height-46;
+            ctx.fill(x,statusY-2,x+textRenderer.getWidth(text)+8,statusY+9,0xdd000000);
+            ctx.drawTextWithShadow(textRenderer,text,x+4,statusY,0xffffffff);
+        }
+        if (!confirming && maxScroll > 0) {
+            int track = bottom-contentTop;
+            int thumb = Math.max(8, track*track/(track+maxScroll));
+            int pos = (track-thumb)*scroll/maxScroll;
+            ctx.fill(x+w+2,contentTop,x+w+4,bottom,0x99000000);
+            ctx.fill(x+w+2,contentTop+pos,x+w+4,contentTop+pos+thumb,0xffbbbbbb);
         }
         super.render(ctx,mx,my,delta);
         if (!confirming) {
             for (Band b : bands) {
-                if (mx >= x && mx < x+w-b.controlWidth && my >= b.y && my < b.y+b.height) {
+                if (!b.help.isEmpty() && mx >= x && mx < x+w-b.controlWidth && my >= b.y && my < b.y+b.height) {
                     ctx.drawTooltip(textRenderer, Text.literal(b.help), mx, my);
                     break;
                 }
-            }
-            for (int i=0, ny=top+49; i<pages.size(); i++) {
-                int nh = Math.min(26, Math.max(15,(panelH-90)/pages.size()));
-                if (mx >= left+6 && mx < left+side-4 && my >= ny && my < ny+nh-2) {
-                    Page p = pages.stream().skip(i).findFirst().orElseThrow();
-                    ctx.drawTooltip(textRenderer, Text.literal(p.subtitle), mx, my);
-                    break;
-                }
-                ny += nh;
             }
         }
     }
