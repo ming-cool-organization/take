@@ -42,6 +42,41 @@ class SegmentsTest {
         }
     }
 
+    @Test void previousSevenActionSessionsRemainExportable() throws Exception {
+        var session = Files.createDirectory(root.resolve("old"));
+        try (var z = new java.util.zip.ZipOutputStream(Files.newOutputStream(session.resolve("00000000-old.take")))) {
+            z.putNextEntry(new java.util.zip.ZipEntry("c0.flashback"));
+            var out = new DataOutputStream(z);
+            Archive.header(out, true, false);
+            out.writeInt(12);
+            out.write(new byte[]{1,0,0,0,1,1,2,0,0,0,1,2,4,0,0,0,0});
+        }
+        assertEquals(1, new Export().write(session, root.resolve("old.zip")));
+    }
+
+    @Test void accurateCameraSurvivesExportBeforeTick() throws Exception {
+        byte[] camera = new FirstPerson().camera(12, net.minecraft.util.math.Vec3d.ZERO, 90, 5, 1);
+        try (var pack = new ChunkPack(root); var session = open(pack, "camera")) {
+            session.begin();
+            session.action(Archive.CAMERA, 0, camera);
+            session.action(Archive.TICK, 0, EMPTY);
+            session.publish(false);
+        }
+        Path dest = root.resolve("camera.zip");
+        assertEquals(1, new Export().write(root.resolve("camera"), dest));
+        try (var zip = new ZipFile(dest.toFile())) {
+            var in = new DataInputStream(zip.getInputStream(zip.getEntry("c0.flashback")));
+            in.readInt();
+            assertEquals(8, in.readUnsignedByte());
+            for (int i = 0; i < 7; i++) in.skipNBytes(in.readUnsignedByte());
+            assertEquals("flashback:action/accurate_player_position_optional", new String(in.readNBytes(in.readUnsignedByte())));
+            in.skipNBytes(in.readInt());
+            assertEquals(7, in.readUnsignedByte());
+            assertArrayEquals(camera, in.readNBytes(in.readInt()));
+            assertEquals(Archive.TICK, in.readUnsignedByte());
+        }
+    }
+
     @Test void sharedAppendAndCorruption() throws Exception {
         byte[] raw = new byte[32768];
         new Random(4321).nextBytes(raw);
@@ -136,8 +171,8 @@ class SegmentsTest {
             assertNotNull(zip.getEntry("level_chunk_caches/1"));
             var in = new DataInputStream(zip.getInputStream(zip.getEntry("c1.flashback")));
             assertEquals(0xD780E884, in.readInt());
-            assertEquals(7, in.readByte());
-            for (int i = 0; i < 7; i++) in.skipNBytes(in.readUnsignedByte());
+            assertEquals(8, in.readByte());
+            for (int i = 0; i < 8; i++) in.skipNBytes(in.readUnsignedByte());
             assertEquals(25, in.readInt());
             in.skipNBytes(12);
             assertEquals(6, in.readUnsignedByte());

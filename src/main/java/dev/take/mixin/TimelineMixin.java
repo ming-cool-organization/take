@@ -5,6 +5,9 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import dev.take.MarkerIcons;
+import dev.take.TrackVolume;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
@@ -13,6 +16,20 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 @Pseudo
 @Mixin(targets = "com.moulberry.flashback.editor.ui.windows.TimelineWindow", remap = false)
 abstract class TimelineMixin {
+    @WrapOperation(method = "renderKeyframeElements", require = 0, at = @At(value = "FIELD", ordinal = 0,
+            opcode = 180, target = "Lcom/moulberry/flashback/state/KeyframeTrack;customName:Ljava/lang/String;"))
+    private static String take$track(@Coerce Object track, Operation<String> original,
+                                     @Share("track") LocalRef<Object> current) {
+        current.set(track);
+        return original.call(track);
+    }
+
+    @Inject(method = "renderKeyframeElements", require = 0, at = @At(value = "INVOKE", ordinal = 0,
+            target = "Limgui/moulberry90/ImGui;invisibleButton(Ljava/lang/String;FF)Z"))
+    private static void take$volume(CallbackInfo ci, @Share("track") LocalRef<Object> current) {
+        if (current.get() instanceof TrackVolume.Control control) TrackVolume.button(control);
+    }
+
     @WrapOperation(method = "renderInner", require = 0, at = @At(value = "INVOKE",
             target = "Lcom/moulberry/flashback/record/ReplayMarker;colour()I"))
     private static int take$remember(@Coerce Object marker, Operation<Integer> original,

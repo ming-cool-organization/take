@@ -281,6 +281,11 @@ public final class Take implements ModInitializer {
         return LIVE.size();
     }
 
+    static void sampleView(UUID id, net.minecraft.util.math.Vec3d pos, float yaw, float pitch) {
+        Recording rec = LIVE.get(id);
+        if (rec != null && rec.ready()) rec.view.look(System.nanoTime(), pos, yaw, pitch);
+    }
+
     public static void join(Channel channel, ServerPlayerEntity player, boolean local) {
         UUID id = player.getUuid();
         var server = player.getServer();
@@ -563,6 +568,7 @@ public final class Take implements ModInitializer {
                 }
                 if (rec.dimension == player.getWorld().getRegistryKey() && rec.refreshPlayer.getAndSet(false))
                     Snapshot.refreshPlayer(player, rec);
+                byte[] camera = rec.view.capture(player, rec);
                 long motionStart = Costs.start();
                 var position = Snapshot.move(player, rec.takeMoved(), rec.motion);
                 Costs.ENTITY.end(motionStart, position == null ? 0 : position.length);
@@ -574,7 +580,7 @@ public final class Take implements ModInitializer {
                     seeded = true;
                 }
                 synchronized (rec) {
-                    rec.tick(position);
+                    rec.tick(position, camera);
                     if (seed != null) rec.rotate(seed);
                 }
             } catch (RuntimeException ex) {

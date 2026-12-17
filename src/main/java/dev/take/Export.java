@@ -13,7 +13,7 @@ public final class Export {
     private record Chunk(int id, byte[] ref) {}
     private final LinkedHashMap<Long, Chunk> chunks = new LinkedHashMap<>();
     private final byte[] buffer = new byte[65536];
-    private final byte[] header;
+    private final byte[] header, legacyHeader;
     private int page, count, pageBytes;
     private boolean hasVoice;
 
@@ -21,6 +21,9 @@ public final class Export {
         var bytes = new ByteArrayOutputStream();
         Archive.header(new DataOutputStream(bytes), true);
         header = bytes.toByteArray();
+        bytes.reset();
+        Archive.header(new DataOutputStream(bytes), true, false);
+        legacyHeader = bytes.toByteArray();
     }
 
     public static void main(String[] args) throws IOException {
@@ -48,7 +51,7 @@ public final class Export {
 
     private int action(int type, DataInputStream in, DataOutputStream out) throws IOException {
         int size = in.readInt();
-        if (type < 0 || type > Archive.CHUNK || size < 0 || size > 64 << 20 ||
+        if (type < 0 || type > Archive.CAMERA || size < 0 || size > 64 << 20 ||
                 (type == Archive.TICK && size != 0)) throw new IOException("Invalid replay action");
         if (type == Archive.SOUND) hasVoice = true;
         if (type == Archive.CHUNK) {
@@ -87,7 +90,12 @@ public final class Export {
             CRC32 crc = new CRC32();
             var checked = new CheckedInputStream(zip.getInputStream(first), crc);
             var data = new DataInputStream(new BufferedInputStream(checked, 65536));
-            if (!Arrays.equals(header, data.readNBytes(header.length))) throw new IOException("Unknown segment version");
+            // Older recordings lack the optional camera action. Keep offsets relative to their own header.
+            byte[] prefix = data.readNBytes(5);
+            if (prefix.length != 5) throw new EOFException();
+            byte[] header = prefix[4] == legacyHeader[4] ? legacyHeader : this.header;
+            if (!Arrays.equals(prefix, Arrays.copyOf(header, 5)) ||
+                    !Arrays.equals(Arrays.copyOfRange(header, 5, header.length), data.readNBytes(header.length - 5))) throw new IOException("Unknown segment version");
             out.write(header);
             int left = data.readInt();
             if (left <= 0 || left > 128 << 20) throw new IOException("Invalid snapshot");

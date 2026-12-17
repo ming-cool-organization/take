@@ -75,7 +75,11 @@ public final class FlashbackExport {
         }
     }
 
-    public static void beforeRender() {
+    public static void beforeRender(float partialTick) {
+        var game = MinecraftClient.getInstance();
+        if (game.player != null && game.getServer() != null && !game.isPaused())
+            Take.sampleView(game.player.getUuid(), game.player.getLerpedPos(partialTick),
+                    game.player.getYaw(), game.player.getPitch());
         if (subjectId == null) return;
         var client = MinecraftClient.getInstance();
         if (client.world == null) return;

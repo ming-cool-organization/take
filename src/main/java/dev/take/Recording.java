@@ -62,6 +62,7 @@ final class Recording {
     private final List<byte[]> config;
     private final byte[] local;
     private volatile boolean login;
+    final FirstPerson view = new FirstPerson();
     final Snapshot.Motion motion = new Snapshot.Motion();
     // Netty adds IDs to incoming. Only the tick thread reads and clears the previous batch.
     private IntOpenHashSet incoming = new IntOpenHashSet();
@@ -198,9 +199,12 @@ final class Recording {
         rotationRequested = false;
     }
 
-    synchronized void tick(byte[] position) {
+    synchronized void tick(byte[] position) { tick(position, null); }
+
+    synchronized void tick(byte[] position, byte[] camera) {
         if (!login) return;
         if (position != null) offer(new Frame(Archive.MOVE, position));
+        if (camera != null) offer(new Frame(Archive.CAMERA, camera));
         offer(NEXT_TICK);
         submitted++;
         if (buffering && submitted - lastAnchor >= 100) rotationRequested = true;

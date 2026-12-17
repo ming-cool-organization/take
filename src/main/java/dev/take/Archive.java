@@ -12,7 +12,7 @@ final class Archive implements AutoCloseable {
     static final int CONFIG = 0, GAME = 1, LOCAL = 2, MOVE = 3, TICK = 4, SOUND = 5;
     private static final String[] ACTIONS = {"configuration_packet", "game_packet",
             "create_local_player", "move_entities", "next_tick", "simple_voice_chat_sound_optional"};
-    static final int CHUNK = 6;
+    static final int CHUNK = 6, CAMERA = 7;
     static final String INITIAL_TERRAIN = "take/initial-terrain";
     private final ByteArrayOutputStream initial = new ByteArrayOutputStream();
     record Item(int type, byte[] data) {}
@@ -91,8 +91,12 @@ final class Archive implements AutoCloseable {
     }
 
     static void header(DataOutputStream out, boolean cached) throws IOException {
+        header(out, cached, cached);
+    }
+
+    static void header(DataOutputStream out, boolean cached, boolean camera) throws IOException {
         out.writeInt(0xD780E884);
-        out.writeByte(ACTIONS.length + (cached ? 1 : 0));
+        out.writeByte(ACTIONS.length + (cached ? 1 : 0) + (camera ? 1 : 0));
         for (String action : ACTIONS) {
             byte[] name = ("flashback:action/" + action).getBytes(StandardCharsets.US_ASCII);
             out.writeByte(name.length);
@@ -100,6 +104,11 @@ final class Archive implements AutoCloseable {
         }
         if (cached) {
             byte[] name = "flashback:action/level_chunk_cached".getBytes(StandardCharsets.US_ASCII);
+            out.writeByte(name.length);
+            out.write(name);
+        }
+        if (camera) {
+            byte[] name = "flashback:action/accurate_player_position_optional".getBytes(StandardCharsets.US_ASCII);
             out.writeByte(name.length);
             out.write(name);
         }

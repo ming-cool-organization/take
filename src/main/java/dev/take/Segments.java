@@ -7,7 +7,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Owned by one writer. Chunk bases are disk references, not copies of loaded terrain. */
 final class Segments implements AutoCloseable {
-    static final int FORGET = 7, CHANGE = 8, RESET = 9, REFRESH = 10, ROTATE = 11, INITIAL = 12;
+    static final int FORGET = 13, CHANGE = 8, RESET = 9, REFRESH = 10, ROTATE = 11, INITIAL = 12;
     private boolean originalDimension = true;
     record Seed(byte[] login, byte[] local, List<Archive.Item> entities) {
         int weight() {

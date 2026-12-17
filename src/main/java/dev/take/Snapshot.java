@@ -65,7 +65,7 @@ final class Snapshot {
         });
     }
 
-    private static byte[] encode(ServerPlayerEntity player, Packet<? super ClientPlayPacketListener> packet) {
+    static byte[] encode(ServerPlayerEntity player, Packet<? super ClientPlayPacketListener> packet) {
         var state = PlayStateFactories.S2C.bind(RegistryByteBuf.makeFactory(player.getRegistryManager()));
         return bytes(b -> state.codec().encode(b, packet));
     }

@@ -64,7 +64,7 @@ final class Rolling {
         while (tick < cut) {
             Item item = items.removeFirst();
             if (item.type == Archive.TICK) tick++;
-            else if (item.seed == null && item.type != Archive.SOUND)
+            else if (item.seed == null && item.type != Archive.SOUND && item.type != Archive.CAMERA)
                 archive.action(item.type, item.key, item.data);
         }
         timeline.trim(cut);
