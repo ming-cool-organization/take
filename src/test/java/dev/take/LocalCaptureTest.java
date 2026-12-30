@@ -20,8 +20,10 @@ class LocalCaptureTest {
     @Test void registersControls() {
         CommandDispatcher<ServerCommandSource> dispatcher = new CommandDispatcher<>();
         Take.register(dispatcher);
-        for (String action : List.of("start", "stop", "status", "clip", "diagnostics"))
-            assertNotNull(dispatcher.findNode(List.of("take", action)).getCommand());
+        for (String action : List.of("smp", "config", "start", "stop", "pause", "resume", "status", "clip", "diagnostics"))
+            assertNotNull(dispatcher.findNode(List.of("take", action)).getCommand(), action);
+        assertNotNull(dispatcher.findNode(List.of("take", "mark", "label")).getCommand());
+        assertNotNull(dispatcher.findNode(List.of("take", "export", "session")).getCommand());
     }
 
     @Test void terrainBurstsAreDeferredUntilUnloadOrDimensionChange() {
