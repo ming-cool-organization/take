@@ -19,18 +19,22 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
+        if (message instanceof BundleS2CPacket bundle) {
+            for (var packet : bundle.getPackets()) safeCapture(ctx, packet);
+        } else if (message instanceof Packet<?> packet) {
+            safeCapture(ctx, packet);
+        }
+        ctx.write(message, promise);
+    }
+
+    private void safeCapture(ChannelHandlerContext ctx, Packet<?> packet) {
         try {
-            if (message instanceof BundleS2CPacket bundle) {
-                for (var packet : bundle.getPackets()) capture(ctx, packet);
-            } else if (message instanceof Packet<?> packet) {
-                capture(ctx, packet);
-            }
+            capture(ctx, packet);
         } catch (RuntimeException ex) {
             Recording rec = ctx.channel().attr(Take.KEY).get();
             if (rec != null) rec.stop("local encoding error");
             Take.LOG.error("Local replay capture failed", ex);
         }
-        ctx.write(message, promise);
     }
 
     @SuppressWarnings("unchecked")
@@ -46,7 +50,10 @@ final class LocalCapture extends ChannelOutboundHandlerAdapter {
             Take.captured(channel, packet, null);
             return;
         }
-        if (!Take.allowed(packet)) return;
+        if (!Take.allowed(packet)) {
+            Take.observe(channel, packet);
+            return;
+        }
         ByteBuf bytes = ctx.alloc().buffer();
         try {
             long start = Costs.start();

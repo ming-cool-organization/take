@@ -2,7 +2,7 @@
   "required": true,
   "package": "dev.take.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "CommandMixin", "JoinMixin", "EncoderMixin", "ServerMixin", "EventMixin", "PayloadMixin", "AdminServerMixin"],
+  "mixins": ["ConnectionAccess", "MovementAccess", "SectionAccess", "CommandMixin", "JoinMixin", "EncoderMixin", "ServerMixin", "EventMixin", "TotemMixin", "AdvancementMixin", "PayloadMixin", "AdminServerMixin"],
   "client": ["ClientMixin", "KeyboardMixin", "OptionsMixin", "AdminClientMixin", "TimelineMixin", "TrackVolumeMixin",
     "VoicePlaybackMixin", "VoiceBufferMixin", "VoiceSourceMixin", "VoicePhysicsMixin", "ReplayLoginMixin", "ExportOptionsMixin", "ExportJobMixin", "ExportCameraMixin"],
   "injectors": {"defaultRequire": 1}

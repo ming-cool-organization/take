@@ -22,6 +22,7 @@ final class ChunkPack implements AutoCloseable {
     static final String NAME = "chunks.pack";
     private static final int MAX_PACKET = 8 << 20;
     private final ReentrantLock lock = new ReentrantLock();
+    private final Object recentLock = new Object();
     private final Map<ByteBuffer, byte[]> recent = new LinkedHashMap<>(256, .75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<ByteBuffer, byte[]> e) {
             return size() > 131072;
@@ -34,8 +35,20 @@ final class ChunkPack implements AutoCloseable {
     private final ConcurrentMap<ByteBuffer, CompletableFuture<byte[]>> flights = new ConcurrentHashMap<>();
 
     private final class Compressor {
-        final ZstdCompressCtx ctx = zstd ? new ZstdCompressCtx().setLevel(1) : null;
-        final Deflater deflater = zstd ? null : new Deflater(Deflater.BEST_SPEED);
+        final ZstdCompressCtx ctx;
+        final Deflater deflater;
+        Compressor() {
+            if (zstd) {
+                ZstdCompressCtx created = new ZstdCompressCtx();
+                try { created.setLevel(zstdLevel); }
+                catch (RuntimeException | Error ex) { created.close(); throw ex; }
+                ctx = created;
+                deflater = null;
+            } else {
+                ctx = null;
+                deflater = new Deflater(Deflater.BEST_SPEED);
+            }
+        }
         void close() { if (ctx != null) ctx.close(); else deflater.end(); }
         byte[] buffer = new byte[8192];
 
@@ -69,9 +82,12 @@ final class ChunkPack implements AutoCloseable {
     private final AtomicReferenceArray<Shared> shared = new AtomicReferenceArray<>(512);
 
     final boolean zstd;
-    ChunkPack(Path directory) { this(directory, true); }
-    ChunkPack(Path directory, boolean preferZstd) {
+    final int zstdLevel;
+    ChunkPack(Path directory) { this(directory, true, 1); }
+    ChunkPack(Path directory, boolean preferZstd) { this(directory, preferZstd, 1); }
+    ChunkPack(Path directory, boolean preferZstd, int level) {
         this.directory = directory;
+        this.zstdLevel = Math.clamp(level, 1, 9);
         boolean available = false;
         if (preferZstd) {
             try { available = Zstd.compressBound(1) > 0; }
@@ -110,15 +126,14 @@ final class ChunkPack implements AutoCloseable {
         long start = Costs.start();
         ByteBuffer key = ByteBuffer.wrap(hash(data));
         Costs.HASH.end(start, data.length);
-        lock.lock();
-        try {
+        synchronized (recentLock) {
             byte[] known = recent.get(key);
             if (known != null) {
                 reused.add(data.length);
                 Costs.REUSED.add(data.length);
                 return known;
             }
-        } finally { lock.unlock(); }
+        }
 
         // Concurrent misses for the same content share one compression and one disk append.
         var mine = new CompletableFuture<byte[]>();
@@ -169,7 +184,8 @@ final class ChunkPack implements AutoCloseable {
         lock.lock();
         try {
             if (failure != null) throw new IOException("Chunk pack unavailable", failure);
-            byte[] known = recent.get(key);
+            byte[] known;
+            synchronized (recentLock) { known = recent.get(key); }
             if (known != null) {
                 reused.add(length);
                 Costs.REUSED.add(length);
@@ -184,12 +200,12 @@ final class ChunkPack implements AutoCloseable {
             int size = payload.remaining();
             byte[] ref = ByteBuffer.allocate(REF_SIZE).putLong(end).putInt(zstd ? -size : size)
                     .putInt(length).put(key.array()).array();
-            end += payload.remaining();
-            if (writes.remaining() < payload.remaining()) flush();
-            if (payload.remaining() <= writes.capacity()) writes.put(payload);
+            if (writes.remaining() < size) flush();
+            if (size <= writes.capacity()) writes.put(payload);
             else while (payload.hasRemaining()) file.write(payload);
+            end += size;
             Costs.WRITE.end(start, size);
-            recent.put(key, ref);
+            synchronized (recentLock) { recent.put(key, ref); }
             return ref;
         } catch (IOException ex) {
             failure = ex;
@@ -227,6 +243,7 @@ final class ChunkPack implements AutoCloseable {
         Reader(FileChannel file) { this.file = file; }
 
         void transfer(byte[] ref, DataOutputStream out) throws IOException {
+            if (ref == null || ref.length != REF_SIZE) throw new IOException("Invalid chunk reference size");
             ByteBuffer fields = ByteBuffer.wrap(ref);
             long offset = fields.getLong();
             int encoded = fields.getInt(), length = fields.getInt();
@@ -279,9 +296,13 @@ final class ChunkPack implements AutoCloseable {
     }
 
     @Override public void close() throws IOException {
-        for (Compressor worker : idle) worker.close();
-        idle.clear();
-        try (checkpoints; var channel = file) { sync(); }
-        recent.clear();
+        lock.lock();
+        try {
+            for (Compressor worker; (worker = idle.poll()) != null;) worker.close();
+            try (checkpoints; var channel = file) { sync(); }
+            finally { file = null; }
+            synchronized (recentLock) { recent.clear(); }
+            for (int i = 0; i < shared.length(); i++) shared.set(i, null);
+        } finally { lock.unlock(); }
     }
 }

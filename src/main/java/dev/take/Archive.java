@@ -15,12 +15,14 @@ final class Archive implements AutoCloseable {
     static final int CHUNK = 6, CAMERA = 7;
     static final String INITIAL_TERRAIN = "take/initial-terrain";
     private final ByteArrayOutputStream initial = new ByteArrayOutputStream();
+    private final DataOutputStream initialOut = new DataOutputStream(initial);
     record Item(int type, byte[] data) {}
     private final ChunkPack pack;
     private final UUID id;
     private final FileChannel file;
     private final CRC32C checksum = new CRC32C();
     private final Checkpoints checkpoints;
+    private final long checkpointIntervalNanos;
     private long lastSync;
     private final Path temporary;
     private final ReplayZip zip;
@@ -28,11 +30,16 @@ final class Archive implements AutoCloseable {
     private int ticks;
 
     Archive(Path root, UUID player) throws IOException {
-        this(root, player, null, 0);
+        this(root, player, null, 0, 2);
     }
 
     Archive(Path root, UUID player, ChunkPack pack, int number) throws IOException {
+        this(root, player, pack, number, 2);
+    }
+
+    Archive(Path root, UUID player, ChunkPack pack, int number, int checkpointSeconds) throws IOException {
         this.pack = pack;
+        this.checkpointIntervalNanos = Math.max(1, checkpointSeconds) * 1_000_000_000L;
         Files.createDirectories(root);
         id = UUID.randomUUID();
         temporary = root.resolve(pack == null ? player + "-" + System.currentTimeMillis() + "-" + id + ".part"
@@ -119,7 +126,7 @@ final class Archive implements AutoCloseable {
 
     // Keep the normal action too so a checkpoint can be recovered without the final index.
     void initialChunk(byte[] ref) throws IOException {
-        new DataOutputStream(initial).writeInt(out.size());
+        initialOut.writeInt(out.size());
         initial.write(ref);
         action(CHUNK, ref);
     }
@@ -130,7 +137,7 @@ final class Archive implements AutoCloseable {
         out.write(bytes);
         if (type == TICK) {
             ticks++;
-            if (ticks == 1 || System.nanoTime() - lastSync >= 2_000_000_000L) checkpoint();
+            if (ticks == 1 || System.nanoTime() - lastSync >= checkpointIntervalNanos) checkpoint();
         }
     }
 
@@ -148,7 +155,7 @@ final class Archive implements AutoCloseable {
         String name = pack == null ? temporary.getFileName().toString().replace(".part", partial ? ".partial.zip" : ".zip")
                 : temporary.getFileName().toString().replace(".take.part", partial ? ".partial.take" : ".take");
         long stored = Files.size(temporary);
-        Files.move(temporary, temporary.resolveSibling(name), StandardCopyOption.ATOMIC_MOVE);
+        Policy.moveReplace(temporary, temporary.resolveSibling(name));
         if (pack == null) checkpoints.remove();
         else pack.checkpoints.published();
         org.slf4j.LoggerFactory.getLogger("take").info("Saved {} ({} ticks, {} bytes, {} before ZIP)",
@@ -158,10 +165,10 @@ final class Archive implements AutoCloseable {
     static void finish(ZipOutputStream zip, FileChannel file, UUID id, int ticks, boolean partial) throws IOException {
         zip.closeEntry();
         zip.putNextEntry(new ZipEntry("metadata.json"));
-        String meta = """
+        String meta = String.format(Locale.ROOT, """
                 {"uuid":"%s","name":"Take %s%s","version_string":"1.21.1","data_version":3955,
                 "protocol_version":767,"total_ticks":%d,"chunks":{"c0.flashback":{"duration":%d}}}
-                """.formatted(id, id, partial ? " (partial)" : "", ticks, ticks);
+                """, id, id, partial ? " (partial)" : "", ticks, ticks);
         zip.write(meta.getBytes(StandardCharsets.UTF_8));
         zip.closeEntry();
         zip.finish();

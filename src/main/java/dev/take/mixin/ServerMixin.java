@@ -11,9 +11,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class ServerMixin {
     @Inject(method = "tick", at = @At("RETURN"))
     private void take$tick(BooleanSupplier keepTicking, CallbackInfo ci) {
-        Take.tick((MinecraftServer) (Object) this);
+        if (!getClass().getName().startsWith("com.moulberry.flashback."))
+            Take.tick((MinecraftServer) (Object) this);
     }
 
     @Inject(method = "shutdown", at = @At("HEAD"))
-    private void take$shutdown(CallbackInfo ci) { Take.shutdown(); }
+    private void take$shutdown(CallbackInfo ci) {
+        if (!getClass().getName().startsWith("com.moulberry.flashback."))
+            Take.shutdown();
+    }
 }

@@ -24,7 +24,8 @@ final class Catalog {
             return true;
         }
         int at(Entry other, int tick) {
-            if (partial || other.partial || !session.getParent().equals(other.session.getParent())) return -1;
+            if (partial || other.partial || tick < 0 || tick >= other.ticks
+                    || !session.getParent().equals(other.session.getParent())) return -1;
             int local = other.start + tick - start;
             return local >= 0 && local < ticks ? local : -1;
         }
@@ -40,11 +41,12 @@ final class Catalog {
         try (var paths = Files.walk(root, 3)) {
             for (Path index : paths.filter(p -> p.endsWith(Timeline.INDEX)).toList()) {
                 Path dir = index.getParent();
-                if (!dir.getFileName().toString().startsWith("session-") ||
-                        !dir.getParent().getFileName().toString().startsWith("run-")) continue;
+                Path run = dir == null ? null : dir.getParent();
+                if (run == null || run.getFileName() == null || !dir.getFileName().toString().startsWith("session-") ||
+                        !run.getFileName().toString().startsWith("run-")) continue;
                 try {
                     Properties p = Timeline.load(dir);
-                    String tags = p.getProperty("dimensions") + " " + p.getProperty("regions");
+                    String tags = p.getProperty("dimensions", "") + " " + p.getProperty("regions", "");
                     StringJoiner marks = new StringJoiner(" ");
                     for (String key : p.stringPropertyNames())
                         if (key.startsWith("mark.")) marks.add(p.getProperty(key));
@@ -75,11 +77,14 @@ final class Catalog {
         if (policy.days() == 0 && policy.perPlayer() == 0 && policy.gib() == 0) return;
         var counts = new HashMap<String,Integer>();
         var expired = new HashSet<Entry>();
+        var countedZips = new HashSet<Path>();
         var entries = read(root);
         long bytes = size(root);
         for (var e : entries) {
             Path zip = e.zip(exports);
-            if (zip != null && Files.isRegularFile(zip, LinkOption.NOFOLLOW_LINKS)) bytes += Files.size(zip);
+            if (zip != null && countedZips.add(zip.toAbsolutePath().normalize())
+                    && Files.isRegularFile(zip, LinkOption.NOFOLLOW_LINKS)) bytes += Files.size(zip);
+            if (e.partial) continue;
             int n = counts.merge(e.player, 1, Integer::sum);
             if ((policy.days() > 0 && now - e.created > policy.days() * 86400000L) ||
                     (policy.perPlayer() > 0 && n > policy.perPlayer())) expired.add(e);
@@ -94,17 +99,28 @@ final class Catalog {
             if (files.stream().anyMatch(f -> !Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS) ||
                     !(f.endsWith(Timeline.INDEX) || f.getFileName().toString().matches("[0-9]{8}-[a-f0-9-]{36}\\.take")))) continue;
             Path zip = e.zip(exports);
+            boolean deleteZip = false;
             if (zip != null && Files.isRegularFile(zip, LinkOption.NOFOLLOW_LINKS)) {
                 try (var z = new ZipFile(zip.toFile())) {
                     var meta = z.getEntry("metadata.json");
-                    if (meta == null || !new String(z.getInputStream(meta).readNBytes(256),
+                    if (meta == null || !new String(z.getInputStream(meta).readNBytes(65536),
                             java.nio.charset.StandardCharsets.UTF_8).contains("\"uuid\":\"" + e.id + "\"")) continue;
+                    deleteZip = true;
                 } catch (IOException damaged) { continue; }
-                bytes -= Files.size(zip);
-                Files.delete(zip);
             }
-            for (var file : files) { bytes -= Files.size(file); Files.delete(file); }
-            Files.delete(e.session);
+            try {
+                for (var file : files) {
+                    long fsize = Files.size(file);
+                    Files.delete(file);
+                    bytes -= fsize;
+                }
+                Files.delete(e.session);
+                if (deleteZip && Files.isRegularFile(zip, LinkOption.NOFOLLOW_LINKS)) {
+                    long zsize = Files.size(zip);
+                    Files.delete(zip);
+                    bytes -= zsize;
+                }
+            } catch (IOException locked) { continue; }
             Path pack = run.resolve(ChunkPack.NAME);
             try (var children = Files.list(run)) {
                 if (children.anyMatch(f -> !f.equals(seal) && !f.equals(pack))) continue;
@@ -119,12 +135,12 @@ final class Catalog {
     }
 
     static void indexRecovery(Path session) throws IOException {
-        int ticks = verify(session);
         String name = session.getFileName().toString();
         if (!name.startsWith("session-") || name.length() < 44 ||
                 Files.exists(session.resolve(Timeline.INDEX))) return;
-        UUID player = UUID.fromString(name.substring(8,44));
-        var timeline = new Timeline("Recuperado-" + player.toString().substring(0,8), 0);
+        UUID player = UUID.fromString(name.substring(8, 44));
+        int ticks = verify(session);
+        var timeline = new Timeline("Recuperado-" + player.toString().substring(0, 8), 0);
         timeline.ticks = ticks;
         timeline.save(session, player, "", true);
     }
@@ -133,6 +149,11 @@ final class Catalog {
         Path dir = Files.createTempDirectory("take-check-");
         Path output = dir.resolve("verify.zip");
         try { return new Export().write(session, output); }
-        finally { Files.deleteIfExists(output); Files.delete(dir); }
+        finally {
+            try (var list = Files.list(dir)) {
+                for (Path f : list.toList()) Files.deleteIfExists(f);
+            } catch (IOException ignored) {}
+            try { Files.deleteIfExists(dir); } catch (IOException ignored) {}
+        }
     }
 }

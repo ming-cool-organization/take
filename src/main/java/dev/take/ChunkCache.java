@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.LongAdder;
 
 /** Immutable packet copies shared by writer queues. Never retain Netty's outbound buffer. */
 final class ChunkCache {
-    private static final int SLOTS = 256, MAX_BYTES = 65536;
+    private static final int SLOTS = 256, MAX_BYTES = 131072;
     private record Entry(byte[] bytes, ByteBuffer view) {
         Entry(byte[] bytes) { this(bytes, ByteBuffer.wrap(bytes)); }
     }

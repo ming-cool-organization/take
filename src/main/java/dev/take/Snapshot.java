@@ -65,8 +65,20 @@ final class Snapshot {
         });
     }
 
+    private static volatile net.minecraft.registry.DynamicRegistryManager cachedRegistries;
+    private static volatile net.minecraft.network.NetworkState<ClientPlayPacketListener> cachedState;
+
+    private static net.minecraft.network.NetworkState<ClientPlayPacketListener> playState(
+            net.minecraft.registry.DynamicRegistryManager registries) {
+        if (cachedRegistries == registries && cachedState != null) return cachedState;
+        var state = PlayStateFactories.S2C.bind(RegistryByteBuf.makeFactory(registries));
+        cachedRegistries = registries;
+        cachedState = state;
+        return state;
+    }
+
     static byte[] encode(ServerPlayerEntity player, Packet<? super ClientPlayPacketListener> packet) {
-        var state = PlayStateFactories.S2C.bind(RegistryByteBuf.makeFactory(player.getRegistryManager()));
+        var state = playState(player.getRegistryManager());
         return bytes(b -> state.codec().encode(b, packet));
     }
 
@@ -77,6 +89,8 @@ final class Snapshot {
             var packet = new ChunkDataS2CPacket(chunk, manager.getLightingProvider(), null, null);
             byte[] data = encode(player, packet);
             rec.completeRefresh(type, key, data, player.getWorld().getRegistryKey());
+        } else if (type == Archive.CHUNK) {
+            rec.initialChunks.remove(key);
         }
     }
 
@@ -103,7 +117,7 @@ final class Snapshot {
                 rules.getBoolean(GameRules.REDUCED_DEBUG_INFO), !rules.getBoolean(GameRules.DO_IMMEDIATE_RESPAWN),
                 rules.getBoolean(GameRules.DO_LIMITED_CRAFTING), player.createCommonPlayerSpawnInfo(world),
                 server.shouldEnforceSecureProfile());
-        var state = PlayStateFactories.S2C.bind(RegistryByteBuf.makeFactory(player.getRegistryManager()));
+        var state = playState(player.getRegistryManager());
         var packets = new ArrayList<Archive.Item>();
         Consumer<Packet<ClientPlayPacketListener>> send = p -> {
             if (Take.allowed(p)) packets.add(new Archive.Item(Archive.GAME, bytes(b -> state.codec().encode(b, p))));

@@ -25,7 +25,8 @@ final class PlayerView {
         else if (packet instanceof ChunkDataS2CPacket p) chunks.add(ChunkPos.toLong(p.getChunkX(), p.getChunkZ()));
         else if (packet instanceof UnloadChunkS2CPacket p) chunks.remove(p.pos().toLong());
         else if (packet instanceof GameJoinS2CPacket p) dimension = p.commonPlayerSpawnInfo().dimension();
-        else if (packet instanceof PlayerRespawnS2CPacket p && dimension != p.commonPlayerSpawnInfo().dimension()) {
+        else if (packet instanceof PlayerRespawnS2CPacket p) {
+            // Minecraft 1.21.1 always recreates ClientWorld on respawn, even in the same dimension.
             dimension = p.commonPlayerSpawnInfo().dimension();
             chunks.clear();
             entities.clear();

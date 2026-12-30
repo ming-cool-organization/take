@@ -30,6 +30,7 @@ final class Segments implements AutoCloseable {
     private final Path root;
     private final UUID player;
     private final List<byte[]> config;
+    private final int checkpointSeconds;
     private final Map<Long, Terrain> visible = new LinkedHashMap<>();
     private final ConcurrentLinkedQueue<Long> refresh;
     private Archive current;
@@ -48,12 +49,18 @@ final class Segments implements AutoCloseable {
 
     Segments(Path root, ChunkPack pack, UUID player, List<byte[]> config, Seed seed,
              ConcurrentLinkedQueue<Long> refresh) {
+        this(root, pack, player, config, seed, refresh, 2);
+    }
+
+    Segments(Path root, ChunkPack pack, UUID player, List<byte[]> config, Seed seed,
+             ConcurrentLinkedQueue<Long> refresh, int checkpointSeconds) {
         this.pack = pack;
         this.root = root;
         this.player = player;
         this.config = config;
         this.pending = seed;
         this.refresh = refresh;
+        this.checkpointSeconds = Math.max(1, checkpointSeconds);
     }
 
     private List<Archive.Item> startup;
@@ -73,7 +80,7 @@ final class Segments implements AutoCloseable {
 
     void begin() throws IOException {
         if (startup == null) prepare();
-        current = new Archive(root, player, pack, sequence++);
+        current = new Archive(root, player, pack, sequence++, checkpointSeconds);
         current.start(config, pending.login, pending.local, startup);
         startup = null;
         initialSize = current.size();

@@ -61,7 +61,7 @@ final class Rolling {
         int cut = Math.max(timeline.skipped, timeline.ticks - window);
         archive.prepare();
         int tick = timeline.skipped;
-        while (tick < cut) {
+        while (tick < cut && !items.isEmpty()) {
             Item item = items.removeFirst();
             if (item.type == Archive.TICK) tick++;
             else if (item.seed == null && item.type != Archive.SOUND && item.type != Archive.CAMERA)

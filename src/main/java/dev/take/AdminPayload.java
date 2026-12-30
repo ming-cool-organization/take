@@ -46,30 +46,67 @@ public record AdminPayload(String data) implements CustomPayload {
         return options;
     }
 
+    private static final java.util.concurrent.ConcurrentMap<UUID, Long> LAST_SAVE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     static int open(ServerPlayerEntity player) {
         if (player == null || !Take.operator(player)) return 0;
-        try {
-            player.networkHandler.sendPacket(new CustomPayloadS2CPacket(encode(Policy.read(Take.SETTINGS))));
-            return 1;
-        } catch (Exception ex) {
-            player.sendMessage(Text.literal("[Take] Erro ao abrir configurações"), false);
-            Take.LOG.warn("Take settings", ex);
-            return 0;
-        }
+        var server = player.getServerWorld().getServer();
+        UUID id = player.getUuid();
+        Thread.startVirtualThread(() -> {
+            try {
+                AdminPayload payload = encode(Policy.read(Take.SETTINGS));
+                server.execute(() -> {
+                    var target = server.getPlayerManager().getPlayer(id);
+                    if (target != null && Take.operator(target))
+                        target.networkHandler.sendPacket(new CustomPayloadS2CPacket(payload));
+                });
+            } catch (Exception ex) {
+                Take.LOG.warn("Take settings", ex);
+                server.execute(() -> {
+                    var target = server.getPlayerManager().getPlayer(id);
+                    if (target != null) target.sendMessage(Text.translatable("take.settings.open_error"), false);
+                });
+            }
+        });
+        return 1;
     }
 
     public void save(ServerPlayerEntity player) {
+        if (player == null) return;
         var server = player.getServerWorld().getServer();
         if (!server.isOnThread() || !Take.operator(player) ||
                 server.getPlayerManager().getPlayer(player.getUuid()) != player) return;
-        try {
-            var updated = Policy.read(Take.SETTINGS);
-            updated.putAll(decode());
-            Take.updateSettings(server, updated);
-            player.sendMessage(Text.literal("[Take] Salvo no servidor. Regras para novas sessões, compressão no reinício."), false);
-        } catch (Exception ex) {
-            player.sendMessage(Text.literal("[Take] Não foi possível aplicar as configurações."), false);
+        UUID id = player.getUuid();
+        long now = System.nanoTime();
+        Long prev = LAST_SAVE.get(id);
+        if (prev != null && now - prev < 1_000_000_000L) return;
+        LAST_SAVE.put(id, now);
+        Properties decoded;
+        try { decoded = decode(); }
+        catch (Exception ex) {
+            player.sendMessage(Text.translatable("take.settings.save_error"), false);
             Take.LOG.warn("Take settings", ex);
+            return;
         }
+        Thread.startVirtualThread(() -> {
+            try {
+                var updated = Policy.read(Take.SETTINGS);
+                updated.putAll(decoded);
+                Policy.save(Take.SETTINGS, updated);
+                Policy parsed = Policy.parse(updated);
+                server.execute(() -> {
+                    Take.applyPolicy(server, parsed);
+                    var target = server.getPlayerManager().getPlayer(id);
+                    if (target != null) target.sendMessage(Text.translatable("take.settings.saved"), false);
+                });
+            } catch (Exception ex) {
+                Take.LOG.warn("Take settings", ex);
+                server.execute(() -> {
+                    var target = server.getPlayerManager().getPlayer(id);
+                    if (target != null) target.sendMessage(Text.translatable("take.settings.save_error"), false);
+                });
+            }
+        });
     }
 }

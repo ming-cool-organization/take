@@ -14,7 +14,7 @@ final class Recording {
     private static final Frame NEXT_TICK = new Frame(Archive.TICK, new byte[0]);
     private final ArrayBlockingQueue<Frame> queue = new ArrayBlockingQueue<>(8193);
     private final Map<UUID, Decoder> audio = new HashMap<>();
-    private int pending;
+    private final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
     private volatile boolean closing;
     private volatile String fault;
     final UUID player;
@@ -40,7 +40,7 @@ final class Recording {
         stop(null);
     }
 
-    synchronized int queued() { return pending; }
+    int queued() { return pending.get(); }
     boolean expired() {
         if (policy == null) return false;
         if (smart)
@@ -84,6 +84,7 @@ final class Recording {
 
     interface Decoder extends AutoCloseable {
         byte[] decode(byte[] opus, boolean group, boolean whisper, float distance);
+        default void reset() {}
         void close();
     }
     interface Factory { Decoder create(UUID speaker); }
@@ -162,7 +163,7 @@ final class Recording {
             event(new Timeline.Event("join", timeline.name, "", 0, 0));
     }
 
-    synchronized boolean canBackfill() { return pending < LIMIT / 4; }
+    boolean canBackfill() { return pending.get() < LIMIT / 4; }
 
     // Netty can unload a chunk or replace it while the server thread encodes the snapshot.
     synchronized void completeRefresh(int type, long key, byte[] data, Object world) {
@@ -183,7 +184,7 @@ final class Recording {
         if (type == Archive.CHUNK) {
             // Local connections can send the entire view in one burst. Rebuild pending
             // terrain from loaded chunks on the server thread when the writer catches up.
-            if (pending > LIMIT / 2) {
+            if (pending.get() > LIMIT / 2) {
                 initialChunks.add(key);
                 return;
             }
@@ -211,19 +212,24 @@ final class Recording {
     }
 
     synchronized void voice(UUID speaker, byte[] data, boolean group, boolean whisper, float distance, Factory factory) {
-        if (login && !closing && data.length > 0 && data.length <= 4096)
-            offer(new Voice(data.clone(), speaker, group, whisper, distance, factory));
+        if (login && !closing && data != null && data.length <= 4096)
+            offer(new Voice(data.length == 0 ? data : data.clone(), speaker, group, whisper, distance, factory));
+    }
+
+    synchronized void voiceEncoded(byte[] encoded) {
+        if (login && !closing && encoded != null && encoded.length > 0)
+            offer(new Frame(Archive.SOUND, encoded));
     }
 
     private void offer(Frame frame) {
         if (closing) return;
         int bytes = frame.weight();
-        if (bytes > LIMIT - pending || queue.remainingCapacity() <= 1) {
+        if (bytes > LIMIT - pending.get() || queue.remainingCapacity() <= 1) {
             Costs.DROPPED.add(bytes);
             stop("queue full");
             return;
         }
-        pending += bytes;
+        pending.addAndGet(bytes);
         long start = Costs.start();
         queue.add(frame);
         Costs.QUEUE.end(start, bytes);
@@ -244,9 +250,7 @@ final class Recording {
         Frame frame = queue.take();
         if (frame == END) return null;
         int bytes = frame.weight();
-        if (bytes > 0) {
-            synchronized (this) { pending -= bytes; }
-        }
+        if (bytes > 0) pending.addAndGet(-bytes);
         return frame;
     }
 
@@ -261,10 +265,12 @@ final class Recording {
         try {
             Frame first = next();
             if (first == null) throw new IOException("Missing login");
+            int cpSeconds = policy != null ? policy.checkpointSeconds() : 2;
+            long rollingBudget = policy != null && policy.bufferMiB() > 0 ? (long) policy.bufferMiB() << 20
+                    : Math.clamp(Runtime.getRuntime().maxMemory() / 64, 8L << 20, 32L << 20);
             try (Segments archive = new Segments(root, pack, player, config,
-                    new Segments.Seed(first.data, local, initialState), refresh)) {
-                Rolling ring = buffering ? new Rolling(archive, timeline, policy.previous(),
-                        Math.clamp(Runtime.getRuntime().maxMemory() / 64, 8L << 20, 32L << 20)) : null;
+                    new Segments.Seed(first.data, local, initialState), refresh, cpSeconds)) {
+                Rolling ring = buffering ? new Rolling(archive, timeline, policy.previous(), rollingBudget) : null;
                 if (ring == null) archive.begin();
                 initialState = List.of();
                 boolean requested = false;
@@ -286,6 +292,11 @@ final class Recording {
                     byte[] bytes = frame.data;
                     if (frame.type == Archive.TICK) audioTick++;
                     if (frame instanceof Voice voice) {
+                        if (bytes.length == 0) {
+                            Decoder existing = audio.get(voice.speaker);
+                            if (existing != null) try { existing.reset(); } catch (RuntimeException | LinkageError ignored) {}
+                            continue;
+                        }
                         if (audioTick < retryAfter.getOrDefault(voice.speaker, 0)) continue;
                         if (audio.size() >= 64 && !audio.containsKey(voice.speaker)) {
                             audioFailed = true;
@@ -295,6 +306,7 @@ final class Recording {
                             Decoder decoder = audio.computeIfAbsent(voice.speaker, voice.factory::create);
                             long start = Costs.start();
                             bytes = decoder.decode(bytes, voice.group, voice.whisper, voice.distance);
+                            if (bytes == null || bytes.length == 0) continue;
                             Costs.AUDIO.end(start, bytes.length);
                         } catch (RuntimeException | LinkageError ex) {
                             if (!audioFailed) LoggerFactory.getLogger("take").warn(
@@ -323,7 +335,6 @@ final class Recording {
                     if (!committed && frame.type == Archive.TICK) committed = true;
                     if (archive.overloaded()) {
                         stop("terrain updates outpaced refresh");
-                        fault = "terrain updates outpaced refresh";
                         break;
                     }
                     if (frame.type == Archive.TICK && !requested && archive.due()) {

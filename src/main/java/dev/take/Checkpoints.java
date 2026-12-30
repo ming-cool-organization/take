@@ -178,6 +178,7 @@ final class Checkpoints implements AutoCloseable {
         String base = name.substring(0, name.length() - ".part".length());
         boolean packed = base.endsWith(".take");
         if (packed) base = base.substring(0, base.length() - 5);
+        if (base.length() < 36) throw new IOException("Invalid replay filename: " + name);
         UUID id = UUID.fromString(base.substring(base.length() - 36));
         Path result = part.resolveSibling(base + (packed ? ".recovered.take" : ".recovered.zip"));
         if (Files.exists(result)) return result;
@@ -193,7 +194,7 @@ final class Checkpoints implements AutoCloseable {
                 if ((int) in.getChecksum().getValue() != good.crc) throw new IOException("Replay changed");
                 Archive.finish(zip, file, id, good.ticks, true);
             }
-            Files.move(temp, result, StandardCopyOption.ATOMIC_MOVE);
+            Policy.moveReplace(temp, result);
             LoggerFactory.getLogger("take").info("Recovered {} ticks to {}", good.ticks, result);
             return result;
         } finally {
