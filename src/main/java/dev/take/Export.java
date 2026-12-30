@@ -27,12 +27,16 @@ public final class Export {
     }
 
     public static void main(String[] args) throws IOException {
-        if (args.length != 2) throw new IllegalArgumentException("java -jar take.jar <session-directory> <output.zip>");
-        new Export().write(Path.of(args[0]).toAbsolutePath(), Path.of(args[1]).toAbsolutePath());
+        if (args.length != 2 && args.length != 4)
+            throw new IllegalArgumentException("java -jar take.jar <session-directory> <output.zip> [startTick endTick]");
+        int startTick = args.length == 4 ? Integer.parseInt(args[2]) : 0;
+        int endTick = args.length == 4 ? Integer.parseInt(args[3]) : Integer.MAX_VALUE;
+        new Export().write(Path.of(args[0]).toAbsolutePath(), Path.of(args[1]).toAbsolutePath(), startTick, endTick);
     }
 
     private int index(byte[] ref) throws IOException {
-        long offset = ByteBuffer.wrap(ref).getLong();
+        ByteBuffer view = ByteBuffer.wrap(ref);
+        long offset = view.getLong();
         Chunk existing = chunks.get(offset);
         if (existing != null) {
             if (!Arrays.equals(existing.ref, ref)) throw new IOException("Conflicting chunk references");
@@ -44,15 +48,19 @@ public final class Export {
             pageBytes = count = 0;
         }
         int id = Math.addExact(Math.multiplyExact(page, 10000), count++);
-        pageBytes = Math.addExact(pageBytes, ByteBuffer.wrap(ref).getInt(12));
+        pageBytes = Math.addExact(pageBytes, view.getInt(12));
         chunks.put(offset, new Chunk(id, ref));
         return id;
     }
 
-    private int action(int type, DataInputStream in, DataOutputStream out) throws IOException {
+    private int action(int type, int maxType, DataInputStream in, DataOutputStream out, boolean emit) throws IOException {
         int size = in.readInt();
-        if (type < 0 || type > Archive.CAMERA || size < 0 || size > 64 << 20 ||
+        if (type < 0 || type > maxType || size < 0 || size > 64 << 20 ||
                 (type == Archive.TICK && size != 0)) throw new IOException("Invalid replay action");
+        if (!emit) {
+            in.skipNBytes(size);
+            return 5 + size;
+        }
         if (type == Archive.SOUND) hasVoice = true;
         if (type == Archive.CHUNK) {
             if (size != ChunkPack.REF_SIZE) throw new IOException("Invalid reference");
@@ -83,47 +91,73 @@ public final class Export {
         out.writeByte(id);
     }
 
-    private int segment(Path source, DataOutputStream out) throws IOException {
+    private record SegmentResult(int sourceTicks, int emittedTicks) {}
+
+    private SegmentResult segment(Path source, DataOutputStream out, int skipTicks, int maxTicks) throws IOException {
         try (var zip = new ZipFile(source.toFile())) {
             ZipEntry first = zip.getEntry("c0.flashback");
             if (first == null) throw new IOException("Bad segment");
             CRC32 crc = new CRC32();
-            var checked = new CheckedInputStream(zip.getInputStream(first), crc);
-            var data = new DataInputStream(new BufferedInputStream(checked, 65536));
-            // Older recordings lack the optional camera action. Keep offsets relative to their own header.
-            byte[] prefix = data.readNBytes(5);
-            if (prefix.length != 5) throw new EOFException();
-            byte[] header = prefix[4] == legacyHeader[4] ? legacyHeader : this.header;
-            if (!Arrays.equals(prefix, Arrays.copyOf(header, 5)) ||
-                    !Arrays.equals(Arrays.copyOfRange(header, 5, header.length), data.readNBytes(header.length - 5))) throw new IOException("Unknown segment version");
-            out.write(header);
-            int left = data.readInt();
-            if (left <= 0 || left > 128 << 20) throw new IOException("Invalid snapshot");
-            int position = header.length + 4 + left;
-            var snapshot = new ByteArrayOutputStream();
-            var state = new DataOutputStream(snapshot);
-            while (left > 0) left -= action(data.readUnsignedByte(), data, state);
-            if (left != 0) throw new IOException("Misaligned snapshot");
-            var terrain = initialTerrain(zip, state);
-            out.writeInt(snapshot.size());
-            snapshot.writeTo(out);
-            int ticks = 0;
-            for (int type; (type = data.read()) != -1;) {
-                if (!terrain.isEmpty() && terrain.getFirst().offset == position) {
-                    var expected = terrain.removeFirst();
-                    if (type != Archive.CHUNK || data.readInt() != ChunkPack.REF_SIZE ||
-                            !Arrays.equals(expected.ref, data.readNBytes(ChunkPack.REF_SIZE)))
-                        throw new IOException("Initial terrain does not match the segment");
-                    position += 5 + ChunkPack.REF_SIZE;
-                } else {
-                    position += action(type, data, out);
+            try (var checked = new CheckedInputStream(zip.getInputStream(first), crc);
+                 var data = new DataInputStream(new BufferedInputStream(checked, 65536))) {
+                // Older recordings lack the optional camera action. Keep offsets relative to their own header.
+                byte[] prefix = data.readNBytes(5);
+                if (prefix.length != 5) throw new EOFException();
+                boolean legacy = prefix[4] == legacyHeader[4];
+                byte[] hdr = legacy ? legacyHeader : this.header;
+                int maxType = legacy ? Archive.CHUNK : Archive.CAMERA;
+                if (!Arrays.equals(prefix, Arrays.copyOf(hdr, 5)) ||
+                        !Arrays.equals(Arrays.copyOfRange(hdr, 5, hdr.length), data.readNBytes(hdr.length - 5)))
+                    throw new IOException("Unknown segment version");
+                int left = data.readInt();
+                if (left <= 0 || left > 128 << 20) throw new IOException("Invalid snapshot");
+                int position = hdr.length + 4 + left;
+                var snapshot = new ByteArrayOutputStream();
+                var state = new DataOutputStream(snapshot);
+                while (left > 0) left -= action(data.readUnsignedByte(), maxType, data, state, true);
+                if (left != 0) throw new IOException("Misaligned snapshot");
+                var terrain = initialTerrain(zip, state);
+                boolean trimming = skipTicks > 0 || maxTicks < Integer.MAX_VALUE;
+                int sourceTicks = 0, emittedTicks = 0;
+                if (!trimming) {
+                    out.write(hdr);
+                    out.writeInt(snapshot.size());
+                    snapshot.writeTo(out);
                 }
-                if (type == Archive.TICK) ticks++;
+                var body = trimming ? new ByteArrayOutputStream() : null;
+                var bodyOut = trimming ? new DataOutputStream(body) : out;
+                for (int type; (type = data.read()) != -1;) {
+                    boolean inWindow = sourceTicks >= skipTicks && emittedTicks < maxTicks;
+                    if (!terrain.isEmpty() && terrain.getFirst().offset == position) {
+                        var expected = terrain.removeFirst();
+                        if (type != Archive.CHUNK || data.readInt() != ChunkPack.REF_SIZE ||
+                                !Arrays.equals(expected.ref, data.readNBytes(ChunkPack.REF_SIZE)))
+                            throw new IOException("Initial terrain does not match the segment");
+                        position += 5 + ChunkPack.REF_SIZE;
+                    } else if (trimming && sourceTicks < skipTicks) {
+                        // Fold pre-window world mutations into the snapshot (excluding tick/sound/camera).
+                        boolean fold = type != Archive.TICK && type != Archive.SOUND && type != Archive.CAMERA;
+                        position += action(type, maxType, data, state, fold);
+                    } else {
+                        position += action(type, maxType, data, bodyOut, inWindow);
+                    }
+                    if (type == Archive.TICK) {
+                        if (inWindow) emittedTicks++;
+                        sourceTicks++;
+                    }
+                }
+                if (!terrain.isEmpty()) throw new IOException("Missing initial terrain");
+                if (crc.getValue() != first.getCrc()) throw new IOException("Segment checksum mismatch");
+                if (sourceTicks == 0) throw new IOException("No ticks");
+                if (trimming && emittedTicks > 0) {
+                    out.write(hdr);
+                    out.writeInt(snapshot.size());
+                    snapshot.writeTo(out);
+                    bodyOut.flush();
+                    body.writeTo(out);
+                }
+                return new SegmentResult(sourceTicks, emittedTicks);
             }
-            if (!terrain.isEmpty()) throw new IOException("Missing initial terrain");
-            if (crc.getValue() != first.getCrc()) throw new IOException("Segment checksum mismatch");
-            if (ticks == 0) throw new IOException("No ticks");
-            return ticks;
         }
     }
 
@@ -148,7 +182,26 @@ public final class Export {
         return entries;
     }
 
+    private static int segmentTicks(Path source) {
+        try (var zip = new ZipFile(source.toFile())) {
+            var meta = zip.getEntry("metadata.json");
+            if (meta == null) return -1;
+            String text = new String(zip.getInputStream(meta).readNBytes(4096), StandardCharsets.UTF_8);
+            int idx = text.indexOf("\"total_ticks\":");
+            if (idx < 0) return -1;
+            int pos = idx + 14;
+            int end = pos;
+            while (end < text.length() && Character.isDigit(text.charAt(end))) end++;
+            return end > pos ? Integer.parseInt(text.substring(pos, end)) : -1;
+        } catch (IOException | NumberFormatException ignored) { return -1; }
+    }
+
     synchronized int write(Path session, Path output) throws IOException {
+        return write(session, output, 0, Integer.MAX_VALUE);
+    }
+
+    synchronized int write(Path session, Path output, int startTick, int endTick) throws IOException {
+        if (startTick < 0 || endTick <= startTick) throw new IllegalArgumentException("Invalid tick range");
         // Offsets are local to a run. Never reuse a previous export's chunk IDs.
         chunks.clear();
         page = count = pageBytes = 0;
@@ -160,8 +213,12 @@ public final class Export {
             files = stream.filter(p -> p.toString().endsWith(".take")).sorted().toList();
         }
         if (files.isEmpty()) throw new IOException("No closed segments");
-        int total = 0;
-        Path temp = Files.createTempFile(output.toAbsolutePath().getParent(), "export-", ".tmp");
+        Path parent = output.toAbsolutePath().getParent();
+        if (parent == null) throw new IOException("Output path has no parent directory");
+        Files.createDirectories(parent);
+        int total = 0, sourceOffset = 0, outIndex = 0;
+        boolean trimming = startTick > 0 || endTick < Integer.MAX_VALUE;
+        Path temp = Files.createTempFile(parent, "export-", ".tmp");
         try {
             try (var file = FileChannel.open(temp, StandardOpenOption.WRITE);
                  var zip = new Archive.ReplayZip(file)) {
@@ -173,18 +230,39 @@ public final class Export {
                     String name = source.getFileName().toString();
                     if (!name.startsWith(String.format(Locale.ROOT, "%08d-", i)))
                         throw new IOException("Missing or duplicate segment " + i);
+                    if (trimming && total >= endTick - startTick) break;
+                    if (trimming && sourceOffset < startTick) {
+                        int segTicks = segmentTicks(source);
+                        if (segTicks > 0 && sourceOffset + segTicks <= startTick) {
+                            sourceOffset += segTicks;
+                            continue;
+                        }
+                    }
                     partial |= name.contains(".partial.") || name.contains(".recovered.");
-                    String entry = "c" + i + ".flashback";
+                    int skipInSeg = Math.max(0, startTick - sourceOffset);
+                    int maxInSeg = trimming ? (endTick - startTick) - total : Integer.MAX_VALUE;
+                    String entry = "c" + outIndex + ".flashback";
                     var segmentEntry = new ZipEntry(entry);
-                    zip.putNextEntry(segmentEntry);
+                    if (!trimming) zip.putNextEntry(segmentEntry);
                     hasVoice = false;
-                    int ticks = segment(source, out);
-                    if (!hasVoice) segmentEntry.setComment("take:silent:" + ticks);
+                    var segBuf = trimming ? new ByteArrayOutputStream() : null;
+                    var segOut = trimming ? new DataOutputStream(segBuf) : out;
+                    SegmentResult res = segment(source, segOut, skipInSeg, maxInSeg);
+                    sourceOffset = Math.addExact(sourceOffset, res.sourceTicks);
+                    if (res.emittedTicks == 0) continue;
+                    if (trimming) {
+                        zip.putNextEntry(segmentEntry);
+                        segOut.flush();
+                        segBuf.writeTo(out);
+                    }
+                    if (!hasVoice) segmentEntry.setComment("take:silent:" + res.emittedTicks);
                     out.flush();
                     zip.closeEntry();
-                    total = Math.addExact(total, ticks);
-                    durations.add("\"" + entry + "\":{\"duration\":" + ticks + "}");
+                    outIndex++;
+                    total = Math.addExact(total, res.emittedTicks);
+                    durations.add("\"" + entry + "\":{\"duration\":" + res.emittedTicks + "}");
                 }
+                if (total == 0) throw new IOException("No ticks in selected range");
                 if (!chunks.isEmpty()) {
                     try (FileChannel pack = FileChannel.open(session.getParent().resolve(ChunkPack.NAME));
                          var reader = new ChunkPack.Reader(pack)) {
@@ -201,19 +279,24 @@ public final class Export {
                     }
                 }
                 zip.putNextEntry(new ZipEntry("metadata.json"));
-                String meta = """
+                String meta = String.format(Locale.ROOT, """
                     {"uuid":"%s","name":"Take %s%s","version_string":"1.21.1","data_version":3955,
                     "protocol_version":767,"total_ticks":%d,"chunks":{%s},"markers":%s}
-                    """.formatted(UUID.fromString(index.getProperty("id", UUID.randomUUID().toString())), output.getFileName().toString().replaceFirst("(?i)\\.zip$", "")
+                    """, UUID.fromString(index.getProperty("id", UUID.randomUUID().toString())),
+                        output.getFileName().toString().replaceFirst("(?i)\\.zip$", "")
                                 .replaceFirst("^Take-", "").replaceAll("[^a-zA-Z0-9_-]", ""),
-                        partial ? " (partial)" : "", total, durations, Timeline.markers(index, total));
+                        partial ? " (partial)" : "", total, durations, Timeline.markers(index, startTick, total));
                 zip.write(meta.getBytes(StandardCharsets.UTF_8));
                 zip.closeEntry();
                 zip.finish();
                 zip.flush();
                 file.force(true);
             }
-            Files.move(temp, output, StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Files.move(temp, output, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temp, output);
+            }
             Costs.EXPORT.end(start, Costs.enabled ? Files.size(output) : 0);
             return total;
         } finally { Files.deleteIfExists(temp); }

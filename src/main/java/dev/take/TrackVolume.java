@@ -1,24 +1,58 @@
 package dev.take;
 
+import java.lang.invoke.*;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.*;
 import java.nio.*;
+import java.util.*;
 import javax.sound.sampled.AudioFormat;
 
-/** Optional Flashback integration. One cached mix per track, never mutate shared PCM. */
+/** Optional Flashback integration. Bounded LRU mix cache per track with Mute/Solo, never mutate shared PCM. */
 public final class TrackVolume {
     public interface Control {
         int take$volume();
         void take$volume(int value);
+        default boolean take$muted() { return false; }
+        default void take$muted(boolean value) {}
     }
 
-    private Object source, mixed;
-    private int lastPercent;
-    private static boolean uiFailed;
+    private record MixKey(Object buffer, int percent) {
+        @Override public boolean equals(Object o) {
+            return o instanceof MixKey other && other.buffer == buffer && other.percent == percent;
+        }
+        @Override public int hashCode() { return 31 * System.identityHashCode(buffer) + percent; }
+    }
+
+    private final Map<MixKey, Object> cache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<MixKey, Object> eldest) {
+            return size() > 12;
+        }
+    };
+    private static volatile WeakReference<Control> soloTrack = new WeakReference<>(null);
+    private static volatile boolean uiFailed;
     private static Control dragging;
     private static float draft;
     private boolean failed;
 
     public static int percent(Integer value) { return value == null ? 100 : Math.clamp(value, 0, 200); }
+
+    public static boolean isSolo(Control track) {
+        return track != null && soloTrack.get() == track;
+    }
+
+    public static void toggleSolo(Control track) {
+        soloTrack = isSolo(track) ? new WeakReference<>(null) : new WeakReference<>(track);
+    }
+
+    public static void clearSolo() { soloTrack = new WeakReference<>(null); }
+
+    public static int effectiveVolume(Control track) {
+        if (track == null) return 100;
+        if (track.take$muted()) return 0;
+        Control solo = soloTrack.get();
+        if (solo != null && solo != track) return 0;
+        return track.take$volume();
+    }
 
     private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
         Field f = type.getDeclaredField(name);
@@ -51,13 +85,17 @@ public final class TrackVolume {
         try {
             if (!Audio.CHANGE.isInstance(change)) return change;
             Object buffer = Audio.CLIP.get(change);
-            if (source != buffer || lastPercent != percent) {
-                AudioFormat format = (AudioFormat)Audio.FORMAT.get(buffer);
-                ByteBuffer data = scale((ByteBuffer)Audio.PCM.get(buffer), format, percent);
-                mixed = Audio.NEW_CLIP.newInstance((int)format.getSampleRate(), Audio.WAVE.get(buffer), data, format);
+            if (buffer == null) return change;
+            MixKey key = new MixKey(buffer, percent);
+            Object mixed = cache.get(key);
+            if (mixed == null) {
+                AudioFormat format = (AudioFormat) Audio.FORMAT.get(buffer);
+                if (format == null || (format.getSampleSizeInBits() != 16 && format.getSampleSizeInBits() != 8))
+                    return change;
+                ByteBuffer data = scale((ByteBuffer) Audio.PCM.get(buffer), format, percent);
+                mixed = Audio.NEW_CLIP.newInstance((int) format.getSampleRate(), Audio.WAVE.get(buffer), data, format);
                 if (VoiceSources.marked(buffer)) VoiceSources.mark(mixed);
-                source = buffer;
-                lastPercent = percent;
+                cache.put(key, mixed);
             }
             return Audio.NEW_CHANGE.newInstance(mixed, Audio.TICK.getInt(change), Audio.SECONDS.getFloat(change));
         } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
@@ -74,78 +112,112 @@ public final class TrackVolume {
         var out = ByteBuffer.allocateDirect(in.remaining()).order(order);
         float gain = percent(percent) / 100f;
         if (format.getSampleSizeInBits() == 16) {
-            while (in.hasRemaining()) out.putShort((short)Math.clamp(Math.round(in.getShort() * gain), -32768, 32767));
+            while (in.remaining() >= 2)
+                out.putShort((short) Math.clamp(Math.round(in.getShort() * gain), -32768, 32767));
+            if (in.hasRemaining()) out.put(in.get());
         } else if (format.getSampleSizeInBits() == 8) {
             // OpenAL 8-bit buffers use unsigned samples with midpoint 128.
-            while (in.hasRemaining()) out.put((byte)Math.clamp(128 + Math.round(((in.get() & 255) - 128) * gain), 0, 255));
-        } else throw new IllegalArgumentException("Unsupported PCM format");
+            while (in.hasRemaining())
+                out.put((byte) Math.clamp(128 + Math.round(((in.get() & 255) - 128) * gain), 0, 255));
+        } else throw new IllegalArgumentException("Unsupported PCM format: " + format.getSampleSizeInBits() + "-bit");
         return out.flip();
     }
 
     private static class Ui {
-        static final Field TYPE;
-        static final Method X, SET_X, HEIGHT, SAME, BUTTON, HOVER, TIP, OPEN, BEGIN, END, WIDTH, SLIDER, ACTIVE, CURRENT, DIRTY;
+        static final MethodHandle TYPE, X, SET_X, HEIGHT, SAME, BUTTON, HOVER, TIP, OPEN, BEGIN, END, WIDTH, SLIDER, ACTIVE, CURRENT, DIRTY;
+        static final Object AUDIO_TYPE;
         static {
             try {
+                var lookup = MethodHandles.publicLookup();
                 Class<?> gui = Class.forName("imgui.moulberry90.ImGui");
-                TYPE = Class.forName("com.moulberry.flashback.state.KeyframeTrack").getField("keyframeType");
-                X = gui.getMethod("getCursorPosX");
-                SET_X = gui.getMethod("setCursorPosX", float.class);
-                HEIGHT = gui.getMethod("getTextLineHeight");
-                SAME = gui.getMethod("sameLine");
-                BUTTON = gui.getMethod("smallButton", String.class);
-                HOVER = gui.getMethod("isItemHovered");
-                TIP = gui.getMethod("setTooltip", String.class);
-                OPEN = gui.getMethod("openPopup", String.class);
-                BEGIN = gui.getMethod("beginPopup", String.class);
-                END = gui.getMethod("endPopup");
-                WIDTH = gui.getMethod("setNextItemWidth", float.class);
-                SLIDER = gui.getMethod("sliderFloat", String.class, float[].class, float.class, float.class, String.class);
-                ACTIVE = gui.getMethod("isItemActive");
-                CURRENT = Class.forName("com.moulberry.flashback.state.EditorStateManager").getMethod("getCurrent");
-                DIRTY = Class.forName("com.moulberry.flashback.state.EditorState").getMethod("markDirty");
+                Class<?> trackCls = Class.forName("com.moulberry.flashback.state.KeyframeTrack");
+                AUDIO_TYPE = Class.forName("com.moulberry.flashback.keyframe.types.AudioKeyframeType").getField("INSTANCE").get(null);
+                TYPE = lookup.unreflectGetter(trackCls.getField("keyframeType"))
+                        .asType(MethodType.methodType(Object.class, Object.class));
+                X = lookup.unreflect(gui.getMethod("getCursorPosX"));
+                SET_X = lookup.unreflect(gui.getMethod("setCursorPosX", float.class));
+                HEIGHT = lookup.unreflect(gui.getMethod("getTextLineHeight"));
+                SAME = lookup.unreflect(gui.getMethod("sameLine"));
+                BUTTON = lookup.unreflect(gui.getMethod("smallButton", String.class));
+                HOVER = lookup.unreflect(gui.getMethod("isItemHovered"));
+                TIP = lookup.unreflect(gui.getMethod("setTooltip", String.class));
+                OPEN = lookup.unreflect(gui.getMethod("openPopup", String.class));
+                BEGIN = lookup.unreflect(gui.getMethod("beginPopup", String.class));
+                END = lookup.unreflect(gui.getMethod("endPopup"));
+                WIDTH = lookup.unreflect(gui.getMethod("setNextItemWidth", float.class));
+                SLIDER = lookup.unreflect(gui.getMethod("sliderFloat", String.class, float[].class, float.class, float.class, String.class));
+                ACTIVE = lookup.unreflect(gui.getMethod("isItemActive"));
+                CURRENT = lookup.unreflect(Class.forName("com.moulberry.flashback.state.EditorStateManager").getMethod("getCurrent"))
+                        .asType(MethodType.methodType(Object.class));
+                DIRTY = lookup.unreflect(Class.forName("com.moulberry.flashback.state.EditorState").getMethod("markDirty"))
+                        .asType(MethodType.methodType(void.class, Object.class));
             } catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
         }
     }
 
+    private static void markDirty() throws Throwable {
+        Object state = Ui.CURRENT.invokeExact();
+        if (state != null) Ui.DIRTY.invokeExact(state);
+    }
+
     public static void button(Control track) {
-        if (uiFailed) return;
+        if (uiFailed || track == null) return;
         try {
-            if (!Ui.TYPE.get(track).getClass().getName().equals("com.moulberry.flashback.keyframe.types.AudioKeyframeType")) return;
-            float x = (float)Ui.X.invoke(null);
-            float unit = (float)Ui.HEIGHT.invoke(null);
-            Ui.SET_X.invoke(null, x - unit * 2.5f);
-            boolean open = (boolean)Ui.BUTTON.invoke(null, "Vol##take");
-            if ((boolean)Ui.HOVER.invoke(null)) Ui.TIP.invoke(null, "Volume: " + track.take$volume() + "%");
-            Ui.SAME.invoke(null);
-            Ui.SET_X.invoke(null, x);
+            if (Ui.TYPE.invokeExact((Object) track) != Ui.AUDIO_TYPE) return;
+            float x = (float) Ui.X.invokeExact();
+            float unit = (float) Ui.HEIGHT.invokeExact();
+            Ui.SET_X.invokeExact(x - unit * 5.2f);
+            boolean muted = track.take$muted();
+            if ((boolean) Ui.BUTTON.invokeExact((muted ? "[M]" : "M") + "##takeMute")) {
+                track.take$muted(!muted);
+                markDirty();
+            }
+            if ((boolean) Ui.HOVER.invokeExact()) Ui.TIP.invokeExact(
+                    net.minecraft.text.Text.translatable(muted ? "take.track.unmute" : "take.track.mute").getString());
+            Ui.SAME.invokeExact();
+            boolean solo = isSolo(track);
+            if ((boolean) Ui.BUTTON.invokeExact((solo ? "[S]" : "S") + "##takeSolo")) {
+                toggleSolo(track);
+            }
+            if ((boolean) Ui.HOVER.invokeExact()) Ui.TIP.invokeExact(
+                    net.minecraft.text.Text.translatable(solo ? "take.track.unsolo" : "take.track.solo").getString());
+            Ui.SAME.invokeExact();
+            boolean open = (boolean) Ui.BUTTON.invokeExact("Vol##take");
+            if ((boolean) Ui.HOVER.invokeExact()) Ui.TIP.invokeExact(
+                    net.minecraft.text.Text.translatable("take.track.volume", track.take$volume()).getString());
+            Ui.SAME.invokeExact();
+            Ui.SET_X.invokeExact(x);
             if (open) {
                 dragging = null;
-                Ui.OPEN.invoke(null, "##takeVolume");
+                Ui.OPEN.invokeExact("##takeVolume");
             }
-            if (!(boolean)Ui.BEGIN.invoke(null, "##takeVolume")) return;
+            if (!(boolean) Ui.BEGIN.invokeExact("##takeVolume")) {
+                if (dragging == track) dragging = null;
+                return;
+            }
             try {
                 float[] value = {dragging == track ? draft : track.take$volume()};
-                Ui.WIDTH.invoke(null, unit * 12);
-                Ui.SLIDER.invoke(null, "Volume", value, 0f, 200f, "%.0f%%");
+                Ui.WIDTH.invokeExact(unit * 12);
+                Ui.SLIDER.invokeExact("Volume", value, 0f, 200f, "%.0f%%");
                 // Commit on release: a drag should not allocate one full PCM buffer per frame.
-                boolean active = (boolean)Ui.ACTIVE.invoke(null);
+                boolean active = (boolean) Ui.ACTIVE.invokeExact();
                 if (active) {
                     dragging = track;
                     draft = value[0];
                 } else dragging = null;
-                if ((boolean)Ui.BUTTON.invoke(null, "-5%")) value[0] -= 5;
-                Ui.SAME.invoke(null);
-                if ((boolean)Ui.BUTTON.invoke(null, "100%")) value[0] = 100;
-                Ui.SAME.invoke(null);
-                if ((boolean)Ui.BUTTON.invoke(null, "+5%")) value[0] += 5;
+                if ((boolean) Ui.BUTTON.invokeExact("-5%")) value[0] -= 5;
+                Ui.SAME.invokeExact();
+                if ((boolean) Ui.BUTTON.invokeExact("100%")) value[0] = 100;
+                Ui.SAME.invokeExact();
+                if ((boolean) Ui.BUTTON.invokeExact("+5%")) value[0] += 5;
                 int next = percent(Math.round(value[0]));
                 if (!active && next != track.take$volume()) {
                     track.take$volume(next);
-                    Ui.DIRTY.invoke(Ui.CURRENT.invoke(null));
+                    markDirty();
                 }
-            } finally { Ui.END.invoke(null); }
-        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            } finally { Ui.END.invokeExact(); }
+        } catch (Throwable e) {
+            if (e instanceof Error err && !(err instanceof LinkageError)) throw err;
             uiFailed = true;
             Take.LOG.warn("Cannot show Flashback track volume", e);
         }
